@@ -207,7 +207,7 @@ Yani 1 ghante ki video 1h 01m ki ho jayegi. Image ke time par awaaz silent rehti
 /delinsert  → image hata do (phir video waisi hi upload hogi)
 
 Ye sirf YouTube par jane wali video me lagti hai. Telegram par original video hi jaati hai.
-Video dobara encode hoti hai; Render ki kam RAM bachane ke liye single-thread memory-safe mode use hota hai, isliye processing me waqt lag sakta hai.
+Video dobara encode hoti hai, isliye badi video me kaafi time lag sakta hai.
 
 ━━ 7. WORDS BADALNA / HATANA ━━
 /replace purana => naya
@@ -718,11 +718,106 @@ async def _run_ff(cmd):
 
 
 async def add_insert_clips(path, prog):
-    """Render-safe path: poori output ko single-thread low-memory mode me banata hai.
-    Stream-copy/concat fast mode ko intentionally avoid kiya gaya hai kyunki usse
-    kuch MP4 files me timestamps/audio sync kharab ho sakta hai."""
-    prog.text = "🖼️ Image jod raha hoon (memory-safe mode)..."
-    return await add_insert_clips_slow(path, prog)
+    """ALL VIDEOS FAST ATTEMPT: original video segments are stream-copied.
+    Only the three still-image clips are encoded. If compatible stream-copy
+    concat is not possible, stop with a clear error; never re-encode the full video.
+    """
+    info = await _probe_video(path)
+
+    # Encoders for common source codecs. The generated still clip must use the
+    # same codec as the source for concat-demuxer stream copy to have a chance.
+    video_encoders = {
+        "h264": ("libx264", ["-preset", "ultrafast", "-crf", "23"]),
+        "hevc": ("libx265", ["-preset", "ultrafast", "-crf", "28"]),
+        "mpeg4": ("mpeg4", ["-q:v", "5"]),
+        "mpeg2video": ("mpeg2video", ["-q:v", "4"]),
+        "vp9": ("libvpx-vp9", ["-deadline", "realtime", "-cpu-used", "8", "-crf", "32", "-b:v", "0"]),
+        "av1": ("libsvtav1", ["-preset", "12", "-crf", "35"]),
+        "prores": ("prores_ks", ["-profile:v", "2"]),
+    }
+    audio_encoders = {
+        "aac": ("aac", ["-b:a", "128k"]),
+        "mp3": ("libmp3lame", ["-b:a", "128k"]),
+        "opus": ("libopus", ["-b:a", "128k"]),
+        "vorbis": ("libvorbis", ["-q:a", "4"]),
+        "ac3": ("ac3", ["-b:a", "192k"]),
+        "eac3": ("eac3", ["-b:a", "192k"]),
+        "flac": ("flac", []),
+        "alac": ("alac", []),
+        "mp2": ("mp2", ["-b:a", "192k"]),
+    }
+
+    vcodec = info["vcodec"]
+    if vcodec not in video_encoders:
+        raise RuntimeError(
+            f"FAST insert supported nahi: video codec '{vcodec or 'unknown'}' ke liye "
+            "matching image-clip encoder configured nahi hai. Original video re-encode nahi ki; "
+            "insert image ke bina original upload karo ya video ko H.264 MP4 me convert karo."
+        )
+    if info["audio"] and info["acodec"] not in audio_encoders:
+        raise RuntimeError(
+            f"FAST insert supported nahi: audio codec '{info['acodec'] or 'unknown'}' ke liye "
+            "matching silent-audio encoder configured nahi hai. Original video re-encode nahi ki."
+        )
+
+    L, dur, W, H, fps = INSERT_SECONDS, info["dur"], info["w"], info["h"], info["fps"]
+    half = dur / 2
+    root, ext = os.path.splitext(path)
+    ext = ext or ".mp4"
+    clip, lst, out_path = root + "_img" + ext, root + "_list.txt", root + "_ins" + ext
+    venc, vopts = video_encoders[vcodec]
+    prog.text = f"🖼️ Image jod raha hoon (FAST attempt: {vcodec}, original video copy)..."
+
+    try:
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+               "-loop", "1", "-framerate", fps, "-t", str(L), "-i", INSERT_IMG]
+        if info["audio"]:
+            layout = "mono" if info["ach"] == 1 else "stereo"
+            cmd += ["-f", "lavfi", "-t", str(L), "-i",
+                    f"anullsrc=r={info['arate']}:cl={layout}"]
+        pix_fmt = "yuv420p"
+        cmd += ["-vf", f"scale={W}:{H}:force_original_aspect_ratio=decrease,"
+                       f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps},format={pix_fmt}",
+                "-c:v", venc, *vopts]
+        if info["audio"]:
+            aenc, aopts = audio_encoders[info["acodec"]]
+            cmd += ["-c:a", aenc, *aopts, "-ar", str(info["arate"]), "-ac", str(info["ach"])]
+        cmd += ["-shortest", clip]
+        await _run_ff(cmd)
+
+        q = lambda value: value.replace("\\", "/").replace("'", "'\\''")
+        with open(lst, "w", encoding="utf-8") as f:
+            f.write(f"file '{q(clip)}'\n")
+            f.write(f"file '{q(path)}'\ninpoint 0\noutpoint {half:.3f}\n")
+            f.write(f"file '{q(clip)}'\n")
+            f.write(f"file '{q(path)}'\ninpoint {half:.3f}\n")
+            f.write(f"file '{q(clip)}'\n")
+
+        # Stream-copy only: no decode/re-encode of the original footage.
+        await _run_ff(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                       "-f", "concat", "-safe", "0", "-i", lst,
+                       "-map", "0", "-c", "copy", "-avoid_negative_ts", "make_zero",
+                       out_path])
+        if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+            raise RuntimeError("FAST concat ne output file nahi banayi")
+
+    except asyncio.CancelledError:
+        safe_delete(out_path)
+        raise
+    except Exception as e:
+        safe_delete(out_path)
+        msg = str(e)
+        raise RuntimeError(
+            "FAST insert is video ke codec/container ke saath technically compatible nahi ho paya. "
+            "Poore video ko slow mode me re-encode nahi kiya gaya, isliye original quality/audio safe hai. "
+            "Insert image ke bina original upload kar sakte ho. Technical detail: " + msg[-500:]
+        ) from e
+    finally:
+        safe_delete(clip)
+        safe_delete(lst)
+
+    prog.text = "🖼️ Image jud gayi: 100% (original video stream-copy)"
+    return out_path
 
 
 async def add_insert_clips_slow(path, prog):
@@ -737,8 +832,7 @@ async def add_insert_clips_slow(path, prog):
     out_path = os.path.splitext(path)[0] + "_ins.mp4"
 
     img = ["-loop", "1", "-framerate", fps, "-t", str(L), "-i", INSERT_IMG]
-    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
-           "-filter_complex_threads", "1", "-threads", "1", "-progress", "pipe:1", "-nostats"]
+    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin", "-progress", "pipe:1", "-nostats"]
     cmd += img                                                   # 0: image (shuru)
     cmd += ["-t", f"{half:.3f}", "-i", path]                     # 1: video pehla aadha
     cmd += img                                                   # 2: image (beech)
@@ -765,14 +859,10 @@ async def add_insert_clips_slow(path, prog):
     cmd += ["-filter_complex", ";".join(fc), "-map", "[v]"]
     if info["audio"]:
         cmd += ["-map", "[a]", "-c:a", "aac", "-b:a", "128k", "-ar", "48000"]
-    # Single encoder thread + ultrafast preset keeps peak RAM low on Render Free (512 MB).
-    # Original resolution/fps is retained; image inserts are silent, original video audio remains.
-    cmd += ["-c:v", "libx264", "-preset", "ultrafast", "-threads", "1", "-crf", "24",
-            "-pix_fmt", "yuv420p", "-fps_mode", "cfr", "-movflags", "+faststart",
-            "-max_muxing_queue_size", "256", out_path]
+    cmd += ["-c:v", "libx264", "-preset", INSERT_PRESET, "-crf", str(INSERT_CRF), "-pix_fmt", "yuv420p",
+            "-movflags", "+faststart", "-max_muxing_queue_size", "1024", out_path]
 
-    safe_delete(out_path)
-    prog.text = f"🖼️ Image jod raha hoon (memory-safe, {L}s har jagah): 0%"
+    prog.text = f"🖼️ Image jod raha hoon (slow mode, {L}s har jagah): 0%"
     t0 = time.time()
     proc = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,

@@ -718,10 +718,17 @@ async def _run_ff(cmd):
 
 
 async def add_insert_clips(path, prog):
-    """FAST: sirf image clip encode hoti hai, original video copy hoti hai (re-encode nahi)."""
+    """Memory-friendly FAST insertion: encode only still-image clips, copy source video.
+
+    IMPORTANT: Never fall back to full-video re-encoding on Render. If fast concat
+    is unsupported/fails, raise an error; run_job catches it and uploads original.
+    """
     info = await _probe_video(path)
     if info["vcodec"] != "h264" or (info["audio"] and info["acodec"] != "aac"):
-        return await add_insert_clips_slow(path, prog)   # copy possible nahi
+        raise RuntimeError(
+            f"FAST insertion ke liye H.264/AAC chahiye; mila video={info['vcodec']} "
+            f"audio={info['acodec'] or 'none'}. Original video upload hogi."
+        )
 
     L, dur, W, H, fps = INSERT_SECONDS, info["dur"], info["w"], info["h"], info["fps"]
     half = dur / 2
@@ -753,16 +760,18 @@ async def add_insert_clips(path, prog):
                        "-f", "concat", "-safe", "0", "-i", lst,
                        "-c", "copy", "-movflags", "+faststart", out_path])
         if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
-            raise RuntimeError("fast concat se file nahi bani")
-    except BaseException as e:
+            raise RuntimeError("fast concat se output file nahi bani")
+    except asyncio.CancelledError:
         safe_delete(out_path)
-        if isinstance(e, Exception) and not CANCEL_EVT.is_set():
-            print("Fast insert fail, slow mode:", repr(e), flush=True)
-            return await add_insert_clips_slow(path, prog)
         raise
+    except Exception as e:
+        safe_delete(out_path)
+        print(f"FAST image insertion failed; original video fallback hoga: {type(e).__name__}: {e}", flush=True)
+        raise RuntimeError(f"FAST image insertion failed: {e}") from e
     finally:
         safe_delete(clip)
         safe_delete(lst)
+
     prog.text = "🖼️ Image jud gayi: 100%"
     return out_path
 
@@ -1495,7 +1504,7 @@ async def watchdog(bot, users):
             t = CURRENT.get("task")
             busy = bool(t and not t.done())   # upload/download chal raha ho to internet bhara hota hai, ping slow ho sakti hai
             if fails >= (30 if busy else 5):
-                print("Watchdog: bot atak gaya, restart kar raha hoon...", flush=True)
+                print("WATCHDOG_RESTART: Telegram connection checks lagatar fail hue; process exit 1.", flush=True)
                 os._exit(1)
 
 

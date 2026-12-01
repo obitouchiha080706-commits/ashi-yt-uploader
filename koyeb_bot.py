@@ -65,9 +65,10 @@ YT_TOKEN_JSON = os.environ.get("YT_TOKEN_JSON") or open(
 
 PORT = int(os.getenv("PORT", "8000"))
 # Speed settings: env variable se badal sakte ho (phone/kam RAM par kam rakho, PC par badha sakte ho)
-WORKERS = int(os.getenv("DL_WORKERS", "12"))             # ek saath kitne download requests
-UP_CONNECTIONS = int(os.getenv("UP_CONNECTIONS", "4"))   # Telegram upload connections
-UP_WORKERS = int(os.getenv("UP_WORKERS", "8"))           # har connection par ek saath kitne parts
+# Render Free (512 MB) ke liye jaan-boojhkar low concurrency. Env se bhi max cap enforce hota hai.
+WORKERS = max(1, min(int(os.getenv("DL_WORKERS", "2")), 2))
+UP_CONNECTIONS = max(1, min(int(os.getenv("UP_CONNECTIONS", "1")), 1))
+UP_WORKERS = max(1, min(int(os.getenv("UP_WORKERS", "2")), 2))
 START_TIME = time.time()
 UPLOAD_CLIENTS = []                      # main() me bharta hai
 CANCEL_EVT = threading.Event()           # cancel dabane par set hota hai
@@ -77,7 +78,8 @@ BG_TASKS = []                            # background tasks ka reference
 CANCEL_BTN = [[Button.inline("❌ Cancel", b"cancel")]]
 PRIVACY = "unlisted"
 CATEGORY_ID = "22"
-UPLOAD_CHUNK = int(os.getenv("YT_CHUNK_MB", "16")) * 1024 * 1024   # YouTube chunk (256KB ka multiple)
+# 4 MB chunks: YouTube resumable upload ke liye 256 KB ka multiple, low RAM.
+UPLOAD_CHUNK = max(1, min(int(os.getenv("YT_CHUNK_MB", "4")), 4)) * 1024 * 1024
 # Download size limit (GB). PC par disk jitni ho utni; env variable MAX_SIZE_GB se badlo
 MAX_SIZE = int(float(os.getenv("MAX_SIZE_GB", "4")) * 1024 ** 3)
 TG_LIMIT = 2000 * 1024 * 1024            # Telegram bot ek file max ~2GB hi bhej sakta hai
@@ -86,8 +88,8 @@ DOWNLOAD_DIR = os.getenv("DOWNLOAD_DIR") or os.path.join(tempfile.gettempdir(), 
 SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
 # Insert image (video me shuru / beech / end me lagne wali image) settings
 INSERT_SECONDS = int(os.getenv("INSERT_SECONDS", "20"))      # har jagah kitne second image dikhe
-INSERT_PRESET = os.getenv("INSERT_PRESET", "veryfast")       # ffmpeg speed: ultrafast / veryfast / fast / medium
-INSERT_CRF = os.getenv("INSERT_CRF", "23")                   # quality (kam number = achhi quality, badi file)
+INSERT_PRESET = "ultrafast"  # low-RAM encoder preset
+INSERT_CRF = "28"             # 720p par reasonable quality, kam bitrate/RAM pressure
 # ----------------------------------------
 
 # t.me/c/ID/9-30   ya   t.me/c/ID/TOPIC/9-30
@@ -705,8 +707,12 @@ async def _probe_video(path):
 
 
 async def _run_ff(cmd):
+    # FFmpeg auto-threading 512MB container me RAM spike kar sakti hai.
+    env = os.environ.copy()
+    env["OMP_NUM_THREADS"] = "1"
+    env["OPENBLAS_NUM_THREADS"] = "1"
     proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+        *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE, env=env)
     try:
         _, err = await proc.communicate()
     except BaseException:
@@ -718,17 +724,10 @@ async def _run_ff(cmd):
 
 
 async def add_insert_clips(path, prog):
-    """Memory-friendly FAST insertion: encode only still-image clips, copy source video.
-
-    IMPORTANT: Never fall back to full-video re-encoding on Render. If fast concat
-    is unsupported/fails, raise an error; run_job catches it and uploads original.
-    """
+    """FAST: sirf image clip encode hoti hai, original video copy hoti hai (re-encode nahi)."""
     info = await _probe_video(path)
     if info["vcodec"] != "h264" or (info["audio"] and info["acodec"] != "aac"):
-        raise RuntimeError(
-            f"FAST insertion ke liye H.264/AAC chahiye; mila video={info['vcodec']} "
-            f"audio={info['acodec'] or 'none'}. Original video upload hogi."
-        )
+        raise RuntimeError("Low-memory mode: is video codec me safe image-insert possible nahi; original video upload hogi")
 
     L, dur, W, H, fps = INSERT_SECONDS, info["dur"], info["w"], info["h"], info["fps"]
     half = dur / 2
@@ -736,14 +735,14 @@ async def add_insert_clips(path, prog):
     clip, lst, out_path = base + "_img.mp4", base + "_list.txt", base + "_ins.mp4"
     prog.text = "🖼️ Image jod raha hoon (fast mode)..."
     try:
-        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin", "-filter_threads", "1",
                "-loop", "1", "-framerate", fps, "-t", str(L), "-i", INSERT_IMG]
         if info["audio"]:
             cmd += ["-f", "lavfi", "-t", str(L),
                     "-i", f"anullsrc=r={info['arate']}:cl={'mono' if info['ach'] == 1 else 'stereo'}"]
         cmd += ["-vf", f"scale={W}:{H}:force_original_aspect_ratio=decrease,"
                        f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps},format=yuv420p",
-                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p"]
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "28", "-threads", "1", "-pix_fmt", "yuv420p"]
         if info["audio"]:
             cmd += ["-c:a", "aac", "-b:a", "128k", "-ar", str(info["arate"]), "-ac", str(info["ach"])]
         cmd += ["-shortest", clip]
@@ -760,26 +759,22 @@ async def add_insert_clips(path, prog):
                        "-f", "concat", "-safe", "0", "-i", lst,
                        "-c", "copy", "-movflags", "+faststart", out_path])
         if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
-            raise RuntimeError("fast concat se output file nahi bani")
-    except asyncio.CancelledError:
+            raise RuntimeError("fast concat se file nahi bani")
+    except BaseException as e:
         safe_delete(out_path)
+        if isinstance(e, Exception) and not CANCEL_EVT.is_set():
+            print("Low-memory insert failed; original video will be uploaded:", repr(e), flush=True)
         raise
-    except Exception as e:
-        safe_delete(out_path)
-        print(f"FAST image insertion failed; original video fallback hoga: {type(e).__name__}: {e}", flush=True)
-        raise RuntimeError(f"FAST image insertion failed: {e}") from e
     finally:
         safe_delete(clip)
         safe_delete(lst)
-
     prog.text = "🖼️ Image jud gayi: 100%"
     return out_path
 
 
 async def add_insert_clips_slow(path, prog):
-    """SLOW (purana tareeka): poori video re-encode. Sirf tab chalta hai jab fast mode possible na ho.
-    Video ke shuru, bilkul beech aur end me INSERT_SECONDS sec ki image jodta hai.
-    Nayi file ka path return karta hai (original file waisi hi rehti hai)."""
+    """Disabled on 512MB deployments: full-video filter_complex re-encoding OOM kara sakti hai."""
+    raise RuntimeError("Full-video re-encode disabled in Render 512MB memory-safe mode; original upload hogi")
     info = await _probe_video(path)
     L = INSERT_SECONDS
     dur, W, H, fps = info["dur"], info["w"], info["h"], info["fps"]
@@ -815,7 +810,7 @@ async def add_insert_clips_slow(path, prog):
     cmd += ["-filter_complex", ";".join(fc), "-map", "[v]"]
     if info["audio"]:
         cmd += ["-map", "[a]", "-c:a", "aac", "-b:a", "128k", "-ar", "48000"]
-    cmd += ["-c:v", "libx264", "-preset", INSERT_PRESET, "-crf", str(INSERT_CRF), "-pix_fmt", "yuv420p",
+    cmd += ["-c:v", "libx264", "-preset", INSERT_PRESET, "-crf", str(INSERT_CRF), "-threads", "1", "-filter_threads", "1", "-filter_complex_threads", "1", "-pix_fmt", "yuv420p",
             "-movflags", "+faststart", "-max_muxing_queue_size", "1024", out_path]
 
     prog.text = f"🖼️ Image jod raha hoon (slow mode, {L}s har jagah): 0%"
@@ -876,37 +871,38 @@ async def add_insert_clips_slow(path, prog):
 
 # ---------- settings: thumbnail + insert image + word replace ----------
 def build_thumbs(src):
-    """Ek image se YouTube (bada) aur Telegram (chhota) thumbnail banata hai."""
-    from PIL import Image
+    """Badi source image ko full-size RAM me decode karke copies banane se bachta hai."""
+    from PIL import Image, ImageOps
 
-    im = Image.open(src).convert("RGB")
-
-    yt = im.copy()
-    yt.thumbnail((1280, 720))
-    q = 90
-    while True:
-        yt.save(THUMB_YT, "JPEG", quality=q)
-        if os.path.getsize(THUMB_YT) <= 1900 * 1024 or q <= 40:
-            break
-        q -= 10
-
-    tg = im.copy()
-    tg.thumbnail((320, 320))
-    q = 85
-    while True:
-        tg.save(THUMB_TG, "JPEG", quality=q)
-        if os.path.getsize(THUMB_TG) <= 190 * 1024 or q <= 40:
-            break
-        q -= 10
+    with Image.open(src) as opened:
+        im = ImageOps.exif_transpose(opened)
+        im.thumbnail((1280, 720))
+        base = im.convert("RGB")
+        q = 85
+        while True:
+            base.save(THUMB_YT, "JPEG", quality=q, optimize=False)
+            if os.path.getsize(THUMB_YT) <= 1900 * 1024 or q <= 40:
+                break
+            q -= 10
+        tg = base.copy()
+        tg.thumbnail((320, 320))
+        q = 80
+        while True:
+            tg.save(THUMB_TG, "JPEG", quality=q, optimize=False)
+            if os.path.getsize(THUMB_TG) <= 190 * 1024 or q <= 40:
+                break
+            q -= 10
+        del tg, base
 
 
 def build_insert_image(src):
-    """Insert image ko achhi quality me save karta hai (video me lagne ke liye)."""
-    from PIL import Image
+    """Insert image ko 720p max dimensions tak resize karke low-memory JPEG banata hai."""
+    from PIL import Image, ImageOps
 
-    im = Image.open(src).convert("RGB")
-    im.thumbnail((1920, 1920))
-    im.save(INSERT_IMG, "JPEG", quality=95)
+    with Image.open(src) as opened:
+        im = ImageOps.exif_transpose(opened)
+        im.thumbnail((1280, 720))
+        im.convert("RGB").save(INSERT_IMG, "JPEG", quality=85, optimize=False)
 
 
 async def save_settings(user):
@@ -1139,7 +1135,7 @@ def rename_with_rules(path):
 
 # ---------- fast Telegram upload (parallel parts) ----------
 async def fast_upload(clients, path, prog, workers=UP_WORKERS):
-    """File ke parts kai connections par ek saath bhejta hai. Chhoti file (<10MB) ke liye path hi return karta hai."""
+    """Low-memory Telegram upload: ek waqt me bahut kam 512KB parts memory me rakhta hai."""
     from telethon.errors import FloodWaitError
     from telethon.tl.functions.upload import SaveBigFilePartRequest
     from telethon.tl.types import InputFileBig
@@ -1150,62 +1146,48 @@ async def fast_upload(clients, path, prog, workers=UP_WORKERS):
     part_size = 512 * 1024
     parts = (size + part_size - 1) // part_size
     file_id = int.from_bytes(os.urandom(8), "big", signed=True)
-    sems = [asyncio.Semaphore(workers) for _ in clients]
-    done = [0]
+    clients = clients or []
+    if not clients:
+        raise RuntimeError("Telegram upload client nahi mila")
+    max_inflight = max(1, min(int(workers), 2, len(clients) * 2))
+    done = 0
 
     async def send(ci, i, data):
-        try:
-            for attempt in range(5):
-                try:
-                    await clients[ci](SaveBigFilePartRequest(file_id, i, parts, data))
-                    break
-                except FloodWaitError as e:
-                    await asyncio.sleep(e.seconds + 1)
-                except Exception:
-                    if attempt == 4:
-                        raise
-                    await asyncio.sleep(1 + attempt)
-            done[0] += len(data)
-            prog(min(done[0], size), size)
-        finally:
-            sems[ci].release()
+        for attempt in range(5):
+            try:
+                await clients[ci](SaveBigFilePartRequest(file_id, i, parts, data))
+                return
+            except FloodWaitError as e:
+                await asyncio.sleep(e.seconds + 1)
+            except Exception:
+                if attempt == 4:
+                    raise
+                await asyncio.sleep(1 + attempt)
+        raise RuntimeError("Telegram upload part retry limit cross ho gayi")
 
-    tasks = []
     try:
         with open(path, "rb") as f:
-            for i in range(parts):
-                data = f.read(part_size)
-                ci = i % len(clients)
-                await sems[ci].acquire()
-                tasks.append(asyncio.create_task(send(ci, i, data)))
-        await asyncio.gather(*tasks)
-    except BaseException:   # cancel ya error: baaki parts rok do
-        for t in tasks:
-            t.cancel()
+            i = 0
+            while True:
+                batch = []
+                for _ in range(max_inflight):
+                    data = f.read(part_size)
+                    if not data:
+                        break
+                    ci = i % len(clients)
+                    batch.append((ci, i, data))
+                    i += 1
+                if not batch:
+                    break
+                # Batch complete hone ke baad hi agle bytes read honge.
+                await asyncio.gather(*(send(ci, idx, data) for ci, idx, data in batch))
+                done += sum(len(x[2]) for x in batch)
+                prog(min(done, size), size)
+                del batch
+    except BaseException:
         raise
     prog(size, size)
     return InputFileBig(id=file_id, parts=parts, name=os.path.basename(path))
-
-
-def probe_video(path):
-    """Duration/size nikalta hai (hachoir se), taaki Telegram par 00:00 na dikhe."""
-    try:
-        from hachoir.metadata import extractMetadata
-        from hachoir.parser import createParser
-
-        parser = createParser(path)
-        if not parser:
-            return None
-        with parser:
-            m = extractMetadata(parser)
-        if not m:
-            return None
-        dur = int(m.get("duration").total_seconds()) if m.has("duration") else 0
-        w = int(m.get("width")) if m.has("width") else 0
-        h = int(m.get("height")) if m.has("height") else 0
-        return DocumentAttributeVideo(duration=dur, w=w, h=h, supports_streaming=True)
-    except Exception:
-        return None
 
 
 # ---------- job processing ----------
@@ -1504,7 +1486,7 @@ async def watchdog(bot, users):
             t = CURRENT.get("task")
             busy = bool(t and not t.done())   # upload/download chal raha ho to internet bhara hota hai, ping slow ho sakti hai
             if fails >= (30 if busy else 5):
-                print("WATCHDOG_RESTART: Telegram connection checks lagatar fail hue; process exit 1.", flush=True)
+                print("Watchdog: bot atak gaya, restart kar raha hoon...", flush=True)
                 os._exit(1)
 
 

@@ -632,7 +632,7 @@ def safe_delete(path):
 
 # ---------- video me insert image (shuru / beech / end) ----------
 async def _probe_video(path):
-    """ffprobe se video ki info: duration, width, height, fps, audio hai ya nahi."""
+    """ffprobe se video ki info: duration, width, height, fps, audio, codec."""
     try:
         proc = await asyncio.create_subprocess_exec(
             "ffprobe", "-v", "error", "-print_format", "json", "-show_streams", "-show_format", path,
@@ -692,11 +692,84 @@ async def _probe_video(path):
         pass
     if dur <= 0:
         raise RuntimeError("Video ki duration pata nahi chali")
-    return {"dur": dur, "w": w, "h": h, "fps": fps_str, "audio": has_audio}
+    vcodec = vs.get("codec_name", "")
+    acodec, arate, ach = "", 48000, 2
+    for s in streams:
+        if s.get("codec_type") == "audio":
+            acodec = s.get("codec_name", "")
+            arate = int(s.get("sample_rate") or 48000)
+            ach = int(s.get("channels") or 2)
+            break
+    return {"dur": dur, "w": w, "h": h, "fps": fps_str, "audio": has_audio,
+            "vcodec": vcodec, "acodec": acodec, "arate": arate, "ach": ach}
+
+
+async def _run_ff(cmd):
+    proc = await asyncio.create_subprocess_exec(
+        *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
+    try:
+        _, err = await proc.communicate()
+    except BaseException:
+        if proc.returncode is None:
+            proc.kill()
+        raise
+    if proc.returncode != 0:
+        raise RuntimeError("ffmpeg fail: " + err.decode("utf-8", "replace")[-300:])
 
 
 async def add_insert_clips(path, prog):
-    """Video ke shuru, bilkul beech aur end me INSERT_SECONDS sec ki image jodta hai.
+    """FAST: sirf image clip encode hoti hai, original video copy hoti hai (re-encode nahi)."""
+    info = await _probe_video(path)
+    if info["vcodec"] != "h264" or (info["audio"] and info["acodec"] != "aac"):
+        return await add_insert_clips_slow(path, prog)   # copy possible nahi
+
+    L, dur, W, H, fps = INSERT_SECONDS, info["dur"], info["w"], info["h"], info["fps"]
+    half = dur / 2
+    base = os.path.splitext(path)[0]
+    clip, lst, out_path = base + "_img.mp4", base + "_list.txt", base + "_ins.mp4"
+    prog.text = "🖼️ Image jod raha hoon (fast mode)..."
+    try:
+        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+               "-loop", "1", "-framerate", fps, "-t", str(L), "-i", INSERT_IMG]
+        if info["audio"]:
+            cmd += ["-f", "lavfi", "-t", str(L),
+                    "-i", f"anullsrc=r={info['arate']}:cl={'mono' if info['ach'] == 1 else 'stereo'}"]
+        cmd += ["-vf", f"scale={W}:{H}:force_original_aspect_ratio=decrease,"
+                       f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps},format=yuv420p",
+                "-c:v", "libx264", "-preset", "ultrafast", "-crf", "23", "-pix_fmt", "yuv420p"]
+        if info["audio"]:
+            cmd += ["-c:a", "aac", "-b:a", "128k", "-ar", str(info["arate"]), "-ac", str(info["ach"])]
+        cmd += ["-shortest", clip]
+        await _run_ff(cmd)
+
+        q = lambda p: p.replace("\\", "/").replace("'", "'\\''")
+        with open(lst, "w", encoding="utf-8") as f:
+            f.write(f"file '{q(clip)}'\n")
+            f.write(f"file '{q(path)}'\ninpoint 0\noutpoint {half:.3f}\n")
+            f.write(f"file '{q(clip)}'\n")
+            f.write(f"file '{q(path)}'\ninpoint {half:.3f}\n")
+            f.write(f"file '{q(clip)}'\n")
+        await _run_ff(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                       "-f", "concat", "-safe", "0", "-i", lst,
+                       "-c", "copy", "-movflags", "+faststart", out_path])
+        if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
+            raise RuntimeError("fast concat se file nahi bani")
+    except BaseException as e:
+        safe_delete(out_path)
+        if isinstance(e, Exception) and not CANCEL_EVT.is_set():
+            print("Fast insert fail, slow mode:", repr(e), flush=True)
+            return await add_insert_clips_slow(path, prog)
+        raise
+    finally:
+        safe_delete(clip)
+        safe_delete(lst)
+    prog.text = "🖼️ Image jud gayi: 100%"
+    return out_path
+
+
+async def add_insert_clips_slow(path, prog):
+    """SLOW (purana tareeka): poori video re-encode. Sirf tab chalta hai jab fast mode possible na ho.
+    Video ke shuru, bilkul beech aur end me INSERT_SECONDS sec ki image jodta hai.
     Nayi file ka path return karta hai (original file waisi hi rehti hai)."""
     info = await _probe_video(path)
     L = INSERT_SECONDS
@@ -736,7 +809,7 @@ async def add_insert_clips(path, prog):
     cmd += ["-c:v", "libx264", "-preset", INSERT_PRESET, "-crf", str(INSERT_CRF), "-pix_fmt", "yuv420p",
             "-movflags", "+faststart", "-max_muxing_queue_size", "1024", out_path]
 
-    prog.text = f"🖼️ Image jod raha hoon (shuru/beech/end, {L}s har jagah): 0%"
+    prog.text = f"🖼️ Image jod raha hoon (slow mode, {L}s har jagah): 0%"
     t0 = time.time()
     proc = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
@@ -767,7 +840,7 @@ async def add_insert_clips(path, prog):
                     pct = min(cur / total_out * 100, 99)
                     el = time.time() - t0
                     eta = (el / cur * (total_out - cur)) if cur > 0 else 0
-                    prog.text = (f"🖼️ Image jod raha hoon: {pct:.0f}%  "
+                    prog.text = (f"🖼️ Image jod raha hoon (slow): {pct:.0f}%  "
                                  f"({int(cur // 60)}m/{int(total_out // 60)}m)  ETA ~{int(eta // 60)}m")
         await proc.wait()
         await err_task

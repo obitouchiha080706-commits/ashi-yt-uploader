@@ -65,9 +65,9 @@ YT_TOKEN_JSON = os.environ.get("YT_TOKEN_JSON") or open(
 
 PORT = int(os.getenv("PORT", "8000"))
 # Speed settings: env variable se badal sakte ho (phone/kam RAM par kam rakho, PC par badha sakte ho)
-WORKERS = int(os.getenv("DL_WORKERS", "12"))             # ek saath kitne download requests
-UP_CONNECTIONS = int(os.getenv("UP_CONNECTIONS", "4"))   # Telegram upload connections
-UP_WORKERS = int(os.getenv("UP_WORKERS", "8"))           # har connection par ek saath kitne parts
+WORKERS = int(os.getenv("DL_WORKERS", "4"))             # ek saath kitne download requests
+UP_CONNECTIONS = int(os.getenv("UP_CONNECTIONS", "1"))   # Telegram upload connections
+UP_WORKERS = int(os.getenv("UP_WORKERS", "2"))           # har connection par ek saath kitne parts
 START_TIME = time.time()
 UPLOAD_CLIENTS = []                      # main() me bharta hai
 CANCEL_EVT = threading.Event()           # cancel dabane par set hota hai
@@ -77,7 +77,7 @@ BG_TASKS = []                            # background tasks ka reference
 CANCEL_BTN = [[Button.inline("❌ Cancel", b"cancel")]]
 PRIVACY = "unlisted"
 CATEGORY_ID = "22"
-UPLOAD_CHUNK = int(os.getenv("YT_CHUNK_MB", "16")) * 1024 * 1024   # YouTube chunk (256KB ka multiple)
+UPLOAD_CHUNK = int(os.getenv("YT_CHUNK_MB", "4")) * 1024 * 1024   # YouTube chunk (256KB ka multiple)
 # Download size limit (GB). PC par disk jitni ho utni; env variable MAX_SIZE_GB se badlo
 MAX_SIZE = int(float(os.getenv("MAX_SIZE_GB", "4")) * 1024 ** 3)
 TG_LIMIT = 2000 * 1024 * 1024            # Telegram bot ek file max ~2GB hi bhej sakta hai
@@ -207,7 +207,7 @@ Yani 1 ghante ki video 1h 01m ki ho jayegi. Image ke time par awaaz silent rehti
 /delinsert  → image hata do (phir video waisi hi upload hogi)
 
 Ye sirf YouTube par jane wali video me lagti hai. Telegram par original video hi jaati hai.
-Video dobara encode hoti hai, isliye badi video me kaafi time lag sakta hai.
+Original video stream-copy hoti hai; sirf insert image clip encode hoti hai. Codec/container mismatch hua to image skip karke original upload hogi.
 
 ━━ 7. WORDS BADALNA / HATANA ━━
 /replace purana => naya
@@ -770,6 +770,7 @@ async def add_insert_clips(path, prog):
 
     try:
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+               "-filter_threads", "1", "-filter_complex_threads", "1",
                "-loop", "1", "-framerate", fps, "-t", str(L), "-i", INSERT_IMG]
         if info["audio"]:
             layout = "mono" if info["ach"] == 1 else "stereo"
@@ -782,8 +783,12 @@ async def add_insert_clips(path, prog):
         if info["audio"]:
             aenc, aopts = audio_encoders[info["acodec"]]
             cmd += ["-c:a", aenc, *aopts, "-ar", str(info["arate"]), "-ac", str(info["ach"])]
-        cmd += ["-shortest", clip]
+        # One encoder thread is important on Render Free (512 MB RAM):
+        # x264/x265 auto-threading can otherwise create a large memory spike.
+        cmd += ["-threads", "1", "-shortest", clip]
+        print(f"INSERT: still clip encoding started codec={vcodec} size={W}x{H} fps={fps}", flush=True)
         await _run_ff(cmd)
+        print("INSERT: still clip encoded; starting stream-copy concat", flush=True)
 
         q = lambda value: value.replace("\\", "/").replace("'", "'\\''")
         with open(lst, "w", encoding="utf-8") as f:
@@ -796,8 +801,9 @@ async def add_insert_clips(path, prog):
         # Stream-copy only: no decode/re-encode of the original footage.
         await _run_ff(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
                        "-f", "concat", "-safe", "0", "-i", lst,
-                       "-map", "0", "-c", "copy", "-avoid_negative_ts", "make_zero",
-                       out_path])
+                       "-map", "0", "-c", "copy", "-threads", "1",
+                       "-avoid_negative_ts", "make_zero", out_path])
+        print(f"INSERT: stream-copy concat finished bytes={os.path.getsize(out_path) if os.path.exists(out_path) else 0}", flush=True)
         if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
             raise RuntimeError("FAST concat ne output file nahi banayi")
 
@@ -1480,9 +1486,11 @@ async def run_job(users, bot, job):
                         results.append(f"⚠️ Insert image nahi judi, original video upload ho rahi hai: {str(e)[:200]}")
                 up = Progress("⬆️ YouTube upload")
                 info["p"] = up
+                print(f"YT: upload starting file={os.path.basename(yt_path)} size={os.path.getsize(yt_path)}", flush=True)
                 url, note = await loop.run_in_executor(
                     None, yt_upload_sync, yt_path, yt_title, up, THUMB_YT if os.path.exists(THUMB_YT) else None
                 )
+                print(f"YT: upload completed {url}", flush=True)
                 results.append(f"▶️ YouTube (Unlisted): {url}{note}")
                 if batch:
                     batch["yt_links"].append(f"{yt_title}\n{url}")
@@ -1547,9 +1555,16 @@ async def watchdog(bot, users):
                         pass
             t = CURRENT.get("task")
             busy = bool(t and not t.done())   # upload/download chal raha ho to internet bhara hota hai, ping slow ho sakti hai
-            if fails >= (30 if busy else 5):
-                print("Watchdog: bot atak gaya, restart kar raha hoon...", flush=True)
-                os._exit(1)
+            if fails in (5, 10, 20, 30):
+                print(
+                    f"Watchdog: {fails} consecutive Telegram health-check failures; "
+                    "process ko kill nahi kar raha. Telethon reconnect ko continue karne de raha hoon.",
+                    flush=True,
+                )
+            # Do not os._exit() here. Telegram can temporarily reset connections or
+            # report PersistentTimestampOutdatedError; killing the Render process
+            # turns a recoverable Telegram hiccup into a full service restart.
+            # Telethon has connection_retries=-1 and keeps reconnecting itself.
 
 
 async def login_bot(saved=None):

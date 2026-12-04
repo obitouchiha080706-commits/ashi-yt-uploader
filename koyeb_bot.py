@@ -65,9 +65,9 @@ YT_TOKEN_JSON = os.environ.get("YT_TOKEN_JSON") or open(
 
 PORT = int(os.getenv("PORT", "8000"))
 # Speed settings: env variable se badal sakte ho (phone/kam RAM par kam rakho, PC par badha sakte ho)
-WORKERS = int(os.getenv("DL_WORKERS", "4"))             # ek saath kitne download requests
-UP_CONNECTIONS = int(os.getenv("UP_CONNECTIONS", "1"))   # Telegram upload connections
-UP_WORKERS = int(os.getenv("UP_WORKERS", "2"))           # har connection par ek saath kitne parts
+WORKERS = int(os.getenv("DL_WORKERS", "12"))             # ek saath kitne download requests
+UP_CONNECTIONS = int(os.getenv("UP_CONNECTIONS", "4"))   # Telegram upload connections
+UP_WORKERS = int(os.getenv("UP_WORKERS", "8"))           # har connection par ek saath kitne parts
 START_TIME = time.time()
 UPLOAD_CLIENTS = []                      # main() me bharta hai
 CANCEL_EVT = threading.Event()           # cancel dabane par set hota hai
@@ -77,7 +77,7 @@ BG_TASKS = []                            # background tasks ka reference
 CANCEL_BTN = [[Button.inline("❌ Cancel", b"cancel")]]
 PRIVACY = "unlisted"
 CATEGORY_ID = "22"
-UPLOAD_CHUNK = int(os.getenv("YT_CHUNK_MB", "4")) * 1024 * 1024   # YouTube chunk (256KB ka multiple)
+UPLOAD_CHUNK = int(os.getenv("YT_CHUNK_MB", "16")) * 1024 * 1024   # YouTube chunk (256KB ka multiple)
 # Download size limit (GB). PC par disk jitni ho utni; env variable MAX_SIZE_GB se badlo
 MAX_SIZE = int(float(os.getenv("MAX_SIZE_GB", "4")) * 1024 ** 3)
 TG_LIMIT = 2000 * 1024 * 1024            # Telegram bot ek file max ~2GB hi bhej sakta hai
@@ -207,7 +207,7 @@ Yani 1 ghante ki video 1h 01m ki ho jayegi. Image ke time par awaaz silent rehti
 /delinsert  → image hata do (phir video waisi hi upload hogi)
 
 Ye sirf YouTube par jane wali video me lagti hai. Telegram par original video hi jaati hai.
-Original video stream-copy hoti hai; sirf insert image clip encode hoti hai. Codec/container mismatch hua to image skip karke original upload hogi.
+Video dobara encode hoti hai, isliye badi video me kaafi time lag sakta hai.
 
 ━━ 7. WORDS BADALNA / HATANA ━━
 /replace purana => naya
@@ -563,8 +563,6 @@ def yt_upload_sync(path, title, prog, thumb=None):
     from googleapiclient.errors import HttpError
     from googleapiclient.http import MediaFileUpload
 
-    if not os.path.isfile(path) or os.path.getsize(path) < 1024:
-        raise RuntimeError("YouTube upload se pehle video file missing ya incomplete mili")
     prog.text = "⬆️ YouTube upload: Google se login ho raha hai..."
     t0 = time.time()
     creds = Credentials.from_authorized_user_info(json.loads(YT_TOKEN_JSON), SCOPES)
@@ -578,8 +576,7 @@ def yt_upload_sync(path, title, prog, thumb=None):
         "snippet": {"title": title[:100], "categoryId": CATEGORY_ID},
         "status": {"privacyStatus": PRIVACY, "selfDeclaredMadeForKids": False},
     }
-    upload_mime = mimetypes.guess_type(path)[0] or "video/mp4"
-    media = MediaFileUpload(path, chunksize=UPLOAD_CHUNK, resumable=True, mimetype=upload_mime)
+    media = MediaFileUpload(path, chunksize=UPLOAD_CHUNK, resumable=True, mimetype="video/*")
     req = yt.videos().insert(part="snippet,status", body=body, media_body=media)
     total = os.path.getsize(path)
     resp, retries = None, 0
@@ -720,49 +717,6 @@ async def _run_ff(cmd):
         raise RuntimeError("ffmpeg fail: " + err.decode("utf-8", "replace")[-300:])
 
 
-async def _validate_fast_output(path, source_info, expected_duration):
-    """Output ko upload se pehle probe + full decode karta hai. Broken timestamps/audio reject honge."""
-    proc = await asyncio.create_subprocess_exec(
-        "ffprobe", "-v", "error", "-show_entries",
-        "format=duration:stream=codec_type,codec_name,duration",
-        "-of", "json", path,
-        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-    )
-    out, err = await proc.communicate()
-    if proc.returncode != 0:
-        raise RuntimeError("Output ffprobe check fail: " + err.decode("utf-8", "replace")[-250:])
-    data = json.loads(out.decode("utf-8", "replace") or "{}")
-    streams = data.get("streams", [])
-    if not any(x.get("codec_type") == "video" for x in streams):
-        raise RuntimeError("Output me video stream nahi hai")
-    if source_info["audio"] and not any(x.get("codec_type") == "audio" for x in streams):
-        raise RuntimeError("Output me original audio stream missing hai")
-    try:
-        duration = float(data.get("format", {}).get("duration") or 0)
-    except Exception:
-        duration = 0
-    if duration < expected_duration - 2:
-        raise RuntimeError(
-            f"Output duration galat hai ({duration:.1f}s; expected lagbhag {expected_duration:.1f}s)"
-        )
-
-    # Sirf probe se freeze/invalid packet timestamps pakde nahi jaate; decode-only
-    # validation karta hai. Isme video re-encode nahi hoti.
-    dec = await asyncio.create_subprocess_exec(
-        "ffmpeg", "-v", "error", "-nostdin", "-threads", "1", "-i", path,
-        "-map", "0:v:0", "-map", "0:a:0?", "-f", "null", "-",
-        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
-    )
-    _, derr = await dec.communicate()
-    decode_log = derr.decode("utf-8", "replace").strip()
-    # FFmpeg kabhi timestamp warnings par exit code 0 deta hai. Ye warnings
-    # YouTube playback me freeze/black video/no-audio ka reason ban sakti hain.
-    if dec.returncode != 0 or decode_log:
-        raise RuntimeError(
-            "Output decode/timestamp validation fail: " + (decode_log[-350:] or "FFmpeg decode error")
-        )
-
-
 async def add_insert_clips(path, prog):
     """ALL VIDEOS FAST ATTEMPT: original video segments are stream-copied.
     Only the three still-image clips are encoded. If compatible stream-copy
@@ -816,7 +770,6 @@ async def add_insert_clips(path, prog):
 
     try:
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
-               "-filter_threads", "1", "-filter_complex_threads", "1",
                "-loop", "1", "-framerate", fps, "-t", str(L), "-i", INSERT_IMG]
         if info["audio"]:
             layout = "mono" if info["ach"] == 1 else "stereo"
@@ -829,12 +782,8 @@ async def add_insert_clips(path, prog):
         if info["audio"]:
             aenc, aopts = audio_encoders[info["acodec"]]
             cmd += ["-c:a", aenc, *aopts, "-ar", str(info["arate"]), "-ac", str(info["ach"])]
-        # One encoder thread is important on Render Free (512 MB RAM):
-        # x264/x265 auto-threading can otherwise create a large memory spike.
-        cmd += ["-threads", "1", "-shortest", clip]
-        print(f"INSERT: still clip encoding started codec={vcodec} size={W}x{H} fps={fps}", flush=True)
+        cmd += ["-shortest", clip]
         await _run_ff(cmd)
-        print("INSERT: still clip encoded; starting stream-copy concat", flush=True)
 
         q = lambda value: value.replace("\\", "/").replace("'", "'\\''")
         with open(lst, "w", encoding="utf-8") as f:
@@ -847,9 +796,8 @@ async def add_insert_clips(path, prog):
         # Stream-copy only: no decode/re-encode of the original footage.
         await _run_ff(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
                        "-f", "concat", "-safe", "0", "-i", lst,
-                       "-map", "0", "-c", "copy", "-threads", "1",
-                       "-avoid_negative_ts", "make_zero", out_path])
-        print(f"INSERT: stream-copy concat finished bytes={os.path.getsize(out_path) if os.path.exists(out_path) else 0}", flush=True)
+                       "-map", "0", "-c", "copy", "-avoid_negative_ts", "make_zero",
+                       out_path])
         if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
             raise RuntimeError("FAST concat ne output file nahi banayi")
 
@@ -1532,11 +1480,9 @@ async def run_job(users, bot, job):
                         results.append(f"⚠️ Insert image nahi judi, original video upload ho rahi hai: {str(e)[:200]}")
                 up = Progress("⬆️ YouTube upload")
                 info["p"] = up
-                print(f"YT: upload starting file={os.path.basename(yt_path)} size={os.path.getsize(yt_path)}", flush=True)
                 url, note = await loop.run_in_executor(
                     None, yt_upload_sync, yt_path, yt_title, up, THUMB_YT if os.path.exists(THUMB_YT) else None
                 )
-                print(f"YT: upload completed {url}", flush=True)
                 results.append(f"▶️ YouTube (Unlisted): {url}{note}")
                 if batch:
                     batch["yt_links"].append(f"{yt_title}\n{url}")
@@ -1601,16 +1547,9 @@ async def watchdog(bot, users):
                         pass
             t = CURRENT.get("task")
             busy = bool(t and not t.done())   # upload/download chal raha ho to internet bhara hota hai, ping slow ho sakti hai
-            if fails in (5, 10, 20, 30):
-                print(
-                    f"Watchdog: {fails} consecutive Telegram health-check failures; "
-                    "process ko kill nahi kar raha. Telethon reconnect ko continue karne de raha hoon.",
-                    flush=True,
-                )
-            # Do not os._exit() here. Telegram can temporarily reset connections or
-            # report PersistentTimestampOutdatedError; killing the Render process
-            # turns a recoverable Telegram hiccup into a full service restart.
-            # Telethon has connection_retries=-1 and keeps reconnecting itself.
+            if fails >= (30 if busy else 5):
+                print("Watchdog: bot atak gaya, restart kar raha hoon...", flush=True)
+                os._exit(1)
 
 
 async def login_bot(saved=None):

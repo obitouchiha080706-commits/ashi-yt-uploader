@@ -563,6 +563,8 @@ def yt_upload_sync(path, title, prog, thumb=None):
     from googleapiclient.errors import HttpError
     from googleapiclient.http import MediaFileUpload
 
+    if not os.path.isfile(path) or os.path.getsize(path) < 1024:
+        raise RuntimeError("YouTube upload se pehle video file missing ya incomplete mili")
     prog.text = "⬆️ YouTube upload: Google se login ho raha hai..."
     t0 = time.time()
     creds = Credentials.from_authorized_user_info(json.loads(YT_TOKEN_JSON), SCOPES)
@@ -576,7 +578,8 @@ def yt_upload_sync(path, title, prog, thumb=None):
         "snippet": {"title": title[:100], "categoryId": CATEGORY_ID},
         "status": {"privacyStatus": PRIVACY, "selfDeclaredMadeForKids": False},
     }
-    media = MediaFileUpload(path, chunksize=UPLOAD_CHUNK, resumable=True, mimetype="video/*")
+    upload_mime = mimetypes.guess_type(path)[0] or "video/mp4"
+    media = MediaFileUpload(path, chunksize=UPLOAD_CHUNK, resumable=True, mimetype=upload_mime)
     req = yt.videos().insert(part="snippet,status", body=body, media_body=media)
     total = os.path.getsize(path)
     resp, retries = None, 0
@@ -717,15 +720,57 @@ async def _run_ff(cmd):
         raise RuntimeError("ffmpeg fail: " + err.decode("utf-8", "replace")[-300:])
 
 
+async def _validate_fast_output(path, source_info, expected_duration):
+    """Output ko upload se pehle probe + full decode karta hai. Broken timestamps/audio reject honge."""
+    proc = await asyncio.create_subprocess_exec(
+        "ffprobe", "-v", "error", "-show_entries",
+        "format=duration:stream=codec_type,codec_name,duration",
+        "-of", "json", path,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+    )
+    out, err = await proc.communicate()
+    if proc.returncode != 0:
+        raise RuntimeError("Output ffprobe check fail: " + err.decode("utf-8", "replace")[-250:])
+    data = json.loads(out.decode("utf-8", "replace") or "{}")
+    streams = data.get("streams", [])
+    if not any(x.get("codec_type") == "video" for x in streams):
+        raise RuntimeError("Output me video stream nahi hai")
+    if source_info["audio"] and not any(x.get("codec_type") == "audio" for x in streams):
+        raise RuntimeError("Output me original audio stream missing hai")
+    try:
+        duration = float(data.get("format", {}).get("duration") or 0)
+    except Exception:
+        duration = 0
+    if duration < expected_duration - 2:
+        raise RuntimeError(
+            f"Output duration galat hai ({duration:.1f}s; expected lagbhag {expected_duration:.1f}s)"
+        )
+
+    # Sirf probe se freeze/invalid packet timestamps pakde nahi jaate; decode-only
+    # validation karta hai. Isme video re-encode nahi hoti.
+    dec = await asyncio.create_subprocess_exec(
+        "ffmpeg", "-v", "error", "-nostdin", "-threads", "1", "-i", path,
+        "-map", "0:v:0", "-map", "0:a:0?", "-f", "null", "-",
+        stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE,
+    )
+    _, derr = await dec.communicate()
+    decode_log = derr.decode("utf-8", "replace").strip()
+    # FFmpeg kabhi timestamp warnings par exit code 0 deta hai. Ye warnings
+    # YouTube playback me freeze/black video/no-audio ka reason ban sakti hain.
+    if dec.returncode != 0 or decode_log:
+        raise RuntimeError(
+            "Output decode/timestamp validation fail: " + (decode_log[-350:] or "FFmpeg decode error")
+        )
+
+
 async def add_insert_clips(path, prog):
-    """ALL VIDEOS FAST ATTEMPT: original video segments are stream-copied.
-    Only the three still-image clips are encoded. If compatible stream-copy
-    concat is not possible, stop with a clear error; never re-encode the full video.
+    """FAST insert: source ke video/audio packets stream-copy; sirf still-image clips encode.
+
+    Unsupported input container ko pehle stream-copy remux karne ki koshish hoti hai.
+    Agar concat output ka audio/timestamp/decode validation pass nahi hota, output reject hota hai;
+    kabhi bhi damaged file YouTube par upload nahi hoti aur full-video re-encode nahi hota.
     """
     info = await _probe_video(path)
-
-    # Encoders for common source codecs. The generated still clip must use the
-    # same codec as the source for concat-demuxer stream copy to have a chance.
     video_encoders = {
         "h264": ("libx264", ["-preset", "ultrafast", "-crf", "23"]),
         "hevc": ("libx265", ["-preset", "ultrafast", "-crf", "28"]),
@@ -746,28 +791,30 @@ async def add_insert_clips(path, prog):
         "alac": ("alac", []),
         "mp2": ("mp2", ["-b:a", "192k"]),
     }
-
-    vcodec = info["vcodec"]
+    vcodec, acodec = info["vcodec"], info["acodec"]
     if vcodec not in video_encoders:
         raise RuntimeError(
-            f"FAST insert supported nahi: video codec '{vcodec or 'unknown'}' ke liye "
-            "matching image-clip encoder configured nahi hai. Original video re-encode nahi ki; "
-            "insert image ke bina original upload karo ya video ko H.264 MP4 me convert karo."
+            f"FAST insert nahi ho sakta: video codec '{vcodec or 'unknown'}' ka compatible still-clip encoder nahi mila. "
+            "Original video ko re-encode nahi kiya. Insert ke bina original upload ki ja sakti hai."
         )
-    if info["audio"] and info["acodec"] not in audio_encoders:
+    if info["audio"] and acodec not in audio_encoders:
         raise RuntimeError(
-            f"FAST insert supported nahi: audio codec '{info['acodec'] or 'unknown'}' ke liye "
-            "matching silent-audio encoder configured nahi hai. Original video re-encode nahi ki."
+            f"FAST insert nahi ho sakta: audio codec '{acodec or 'unknown'}' ka silent-clip encoder nahi mila. "
+            "Original audio ko re-encode nahi kiya. Insert ke bina original upload ki ja sakti hai."
         )
 
     L, dur, W, H, fps = INSERT_SECONDS, info["dur"], info["w"], info["h"], info["fps"]
     half = dur / 2
-    root, ext = os.path.splitext(path)
-    ext = ext or ".mp4"
-    clip, lst, out_path = root + "_img" + ext, root + "_list.txt", root + "_ins" + ext
+    root = os.path.splitext(path)[0]
+    # MP4 is best for YouTube when streams are MP4-compatible; otherwise use MKV
+    # as a neutral intermediate rather than forcing an incompatible MP4 mux.
+    mp4_codecs = {"h264", "hevc", "mpeg4", "mpeg2video", "av1"}
+    out_ext = ".mp4" if vcodec in mp4_codecs and (not info["audio"] or acodec in {"aac", "mp3", "ac3", "eac3", "alac"}) else ".mkv"
+    clip, lst, out_path = root + "_img" + out_ext, root + "_list.txt", root + "_ins" + out_ext
+    remux_path = root + "_fastsrc" + out_ext
+    work_source = path
     venc, vopts = video_encoders[vcodec]
-    prog.text = f"🖼️ Image jod raha hoon (FAST attempt: {vcodec}, original video copy)..."
-
+    prog.text = f"🖼️ Image jod raha hoon (FAST · {vcodec}/{acodec or 'no audio'} · original copy)..."
     try:
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
                "-filter_threads", "1", "-filter_complex_threads", "1",
@@ -776,53 +823,74 @@ async def add_insert_clips(path, prog):
             layout = "mono" if info["ach"] == 1 else "stereo"
             cmd += ["-f", "lavfi", "-t", str(L), "-i",
                     f"anullsrc=r={info['arate']}:cl={layout}"]
-        pix_fmt = "yuv420p"
         cmd += ["-vf", f"scale={W}:{H}:force_original_aspect_ratio=decrease,"
-                       f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps},format={pix_fmt}",
+                       f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps},format=yuv420p",
                 "-c:v", venc, *vopts]
         if info["audio"]:
-            aenc, aopts = audio_encoders[info["acodec"]]
+            aenc, aopts = audio_encoders[acodec]
             cmd += ["-c:a", aenc, *aopts, "-ar", str(info["arate"]), "-ac", str(info["ach"])]
-        # One encoder thread is important on Render Free (512 MB RAM):
-        # x264/x265 auto-threading can otherwise create a large memory spike.
         cmd += ["-threads", "1", "-shortest", clip]
-        print(f"INSERT: still clip encoding started codec={vcodec} size={W}x{H} fps={fps}", flush=True)
+        print(f"INSERT: still clip encode start codec={vcodec}, audio={acodec}, {W}x{H}", flush=True)
         await _run_ff(cmd)
-        print("INSERT: still clip encoded; starting stream-copy concat", flush=True)
 
+        # Container mismatch ho to pehle remux-only try karo. Is step me bhi
+        # video/audio packets copy hote hain; poori video re-encode nahi hoti.
+        source_ext = os.path.splitext(path)[1].lower()
+        if source_ext != out_ext:
+            remux_cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                         "-i", path, "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy"]
+            if out_ext == ".mp4":
+                remux_cmd += ["-movflags", "+faststart"]
+            remux_cmd.append(remux_path)
+            try:
+                await _run_ff(remux_cmd)
+                if os.path.exists(remux_path) and os.path.getsize(remux_path) > 1024:
+                    work_source = remux_path
+                    print(f"INSERT: input remuxed by stream-copy to {out_ext}", flush=True)
+            except Exception as remux_error:
+                safe_delete(remux_path)
+                print(f"INSERT: container remux unavailable, trying original container: {remux_error}", flush=True)
+
+        # Concat only the primary video + primary audio tracks. Extra subtitles,
+        # data streams and secondary audio tracks are intentionally excluded:
+        # concat requires identical stream layouts and these caused broken output.
         q = lambda value: value.replace("\\", "/").replace("'", "'\\''")
         with open(lst, "w", encoding="utf-8") as f:
             f.write(f"file '{q(clip)}'\n")
-            f.write(f"file '{q(path)}'\ninpoint 0\noutpoint {half:.3f}\n")
+            f.write(f"file '{q(work_source)}'\ninpoint 0\noutpoint {half:.3f}\n")
             f.write(f"file '{q(clip)}'\n")
-            f.write(f"file '{q(path)}'\ninpoint {half:.3f}\n")
+            f.write(f"file '{q(work_source)}'\ninpoint {half:.3f}\n")
             f.write(f"file '{q(clip)}'\n")
 
-        # Stream-copy only: no decode/re-encode of the original footage.
-        await _run_ff(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
-                       "-f", "concat", "-safe", "0", "-i", lst,
-                       "-map", "0", "-c", "copy", "-threads", "1",
-                       "-avoid_negative_ts", "make_zero", out_path])
-        print(f"INSERT: stream-copy concat finished bytes={os.path.getsize(out_path) if os.path.exists(out_path) else 0}", flush=True)
-        if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
-            raise RuntimeError("FAST concat ne output file nahi banayi")
+        concat_cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                      "-fflags", "+genpts", "-f", "concat", "-safe", "0", "-i", lst,
+                      "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-threads", "1",
+                      "-max_interleave_delta", "0"]
+        if out_ext == ".mp4":
+            concat_cmd += ["-movflags", "+faststart"]
+        concat_cmd.append(out_path)
+        await _run_ff(concat_cmd)
+        if not os.path.exists(out_path) or os.path.getsize(out_path) < 1024:
+            raise RuntimeError("FFmpeg ne valid output file nahi banayi")
+
+        await _validate_fast_output(out_path, info, dur + 3 * L)
+        print(f"INSERT: output validated OK bytes={os.path.getsize(out_path)}", flush=True)
 
     except asyncio.CancelledError:
         safe_delete(out_path)
         raise
     except Exception as e:
         safe_delete(out_path)
-        msg = str(e)
         raise RuntimeError(
-            "FAST insert is video ke codec/container ke saath technically compatible nahi ho paya. "
-            "Poore video ko slow mode me re-encode nahi kiya gaya, isliye original quality/audio safe hai. "
-            "Insert image ke bina original upload kar sakte ho. Technical detail: " + msg[-500:]
+            "FAST insert fail hua, isliye damaged video upload nahi hogi. Full video re-encode nahi ki gayi. "
+            "Bot original video ko insert image ke bina upload karega. Technical detail: " + str(e)[-500:]
         ) from e
     finally:
         safe_delete(clip)
         safe_delete(lst)
+        safe_delete(remux_path)
 
-    prog.text = "🖼️ Image jud gayi: 100% (original video stream-copy)"
+    prog.text = "🖼️ Image jud gayi + video/audio validation pass (original streams copy)"
     return out_path
 
 

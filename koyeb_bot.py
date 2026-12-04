@@ -851,21 +851,47 @@ async def add_insert_clips(path, prog):
                 safe_delete(remux_path)
                 print(f"INSERT: container remux unavailable, trying original container: {remux_error}", flush=True)
 
-        # Concat only the primary video + primary audio tracks. Extra subtitles,
-        # data streams and secondary audio tracks are intentionally excluded:
-        # concat requires identical stream layouts and these caused broken output.
+        # IMPORTANT: concat-demuxer ke inpoint/outpoint par source ke original
+        # packet timestamps carry hote hain. Midpoint cut ke aas-paas negative /
+        # overlapping DTS ban sakte hain (YouTube par freeze/no-audio). Isliye
+        # source ko do ALAG temporary segments me stream-copy remux karo. Har
+        # segment ka timestamp zero se start hoga; source video/audio re-encode
+        # nahi hote. Midpoint seek keyframe boundary par approximate ho sakta hai.
+        seg1 = root + "_fastpart1" + out_ext
+        seg2 = root + "_fastpart2" + out_ext
+        temp_segments = [seg1, seg2]
+        map_args = ["-map", "0:v:0", "-map", "0:a:0?", "-c", "copy",
+                    "-fflags", "+genpts", "-avoid_negative_ts", "make_zero",
+                    "-max_interleave_delta", "0"]
+        split1 = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                  "-i", work_source, "-t", f"{half:.3f}", *map_args]
+        if out_ext == ".mp4":
+            split1 += ["-movflags", "+faststart"]
+        split1.append(seg1)
+        await _run_ff(split1)
+
+        split2 = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+                  "-ss", f"{half:.3f}", "-i", work_source, *map_args]
+        if out_ext == ".mp4":
+            split2 += ["-movflags", "+faststart"]
+        split2.append(seg2)
+        await _run_ff(split2)
+        for part in temp_segments:
+            if not os.path.exists(part) or os.path.getsize(part) < 1024:
+                raise RuntimeError("Source ko timestamp-safe segments me split nahi kar paya")
+
         q = lambda value: value.replace("\\", "/").replace("'", "'\\''")
         with open(lst, "w", encoding="utf-8") as f:
             f.write(f"file '{q(clip)}'\n")
-            f.write(f"file '{q(work_source)}'\ninpoint 0\noutpoint {half:.3f}\n")
+            f.write(f"file '{q(seg1)}'\n")
             f.write(f"file '{q(clip)}'\n")
-            f.write(f"file '{q(work_source)}'\ninpoint {half:.3f}\n")
+            f.write(f"file '{q(seg2)}'\n")
             f.write(f"file '{q(clip)}'\n")
 
         concat_cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
                       "-fflags", "+genpts", "-f", "concat", "-safe", "0", "-i", lst,
                       "-map", "0:v:0", "-map", "0:a:0?", "-c", "copy", "-threads", "1",
-                      "-max_interleave_delta", "0"]
+                      "-avoid_negative_ts", "make_zero", "-max_interleave_delta", "0"]
         if out_ext == ".mp4":
             concat_cmd += ["-movflags", "+faststart"]
         concat_cmd.append(out_path)
@@ -889,6 +915,8 @@ async def add_insert_clips(path, prog):
         safe_delete(clip)
         safe_delete(lst)
         safe_delete(remux_path)
+        safe_delete(root + "_fastpart1" + out_ext)
+        safe_delete(root + "_fastpart2" + out_ext)
 
     prog.text = "🖼️ Image jud gayi + video/audio validation pass (original streams copy)"
     return out_path

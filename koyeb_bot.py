@@ -207,7 +207,7 @@ Yani 1 ghante ki video 1h 01m ki ho jayegi. Image ke time par awaaz silent rehti
 /delinsert  → image hata do (phir video waisi hi upload hogi)
 
 Ye sirf YouTube par jane wali video me lagti hai. Telegram par original video hi jaati hai.
-Original video stream-copy hoti hai; sirf insert image clip encode hoti hai. Codec/container mismatch hua to image skip karke original upload hogi.
+Video ko ek controlled FFmpeg pass me process kiya jata hai. Original video ke dono parts ka audio preserve hota hai; image ke teenon 20-second segments silent rehte hain. Render Free ke liye one-thread aur max 720p processing rakhi gayi hai.
 
 ━━ 7. WORDS BADALNA / HATANA ━━
 /replace purana => naya
@@ -718,158 +718,98 @@ async def _run_ff(cmd):
 
 
 async def add_insert_clips(path, prog):
-    """ALL VIDEOS FAST ATTEMPT: original video segments are stream-copied.
-    Only the three still-image clips are encoded. If compatible stream-copy
-    concat is not possible, stop with a clear error; never re-encode the full video.
+    """Image ko start, middle aur end me INSERT_SECONDS ke liye lagata hai.
+
+    Original input file ko kabhi overwrite nahi karta. Output timeline:
+      image (20s) + original video ka first half + image (20s)
+      + original video ka second half + image (20s)
+
+    Original video ke dono parts ka audio preserve hota hai. Image segments par
+    silent audio hota hai. Ek hi FFmpeg pass, one thread aur max 720p frame size
+    Render Free (512 MB) par memory pressure kam rakhte hain.
     """
+    if not os.path.exists(INSERT_IMG):
+        raise RuntimeError("Insert image set nahi hai")
+
     info = await _probe_video(path)
+    L = max(1, int(INSERT_SECONDS))
+    dur = float(info["dur"])
+    if dur < 2:
+        raise RuntimeError("Video bahut chhoti hai; insert ke liye kam se kam 2 seconds chahiye")
 
-    # Encoders for common source codecs. The generated still clip must use the
-    # same codec as the source for concat-demuxer stream copy to have a chance.
-    video_encoders = {
-        "h264": ("libx264", ["-preset", "ultrafast", "-crf", "23"]),
-        "hevc": ("libx265", ["-preset", "ultrafast", "-crf", "28"]),
-        "mpeg4": ("mpeg4", ["-q:v", "5"]),
-        "mpeg2video": ("mpeg2video", ["-q:v", "4"]),
-        "vp9": ("libvpx-vp9", ["-deadline", "realtime", "-cpu-used", "8", "-crf", "32", "-b:v", "0"]),
-        "av1": ("libsvtav1", ["-preset", "12", "-crf", "35"]),
-        "prores": ("prores_ks", ["-profile:v", "2"]),
-    }
-    audio_encoders = {
-        "aac": ("aac", ["-b:a", "128k"]),
-        "mp3": ("libmp3lame", ["-b:a", "128k"]),
-        "opus": ("libopus", ["-b:a", "128k"]),
-        "vorbis": ("libvorbis", ["-q:a", "4"]),
-        "ac3": ("ac3", ["-b:a", "192k"]),
-        "eac3": ("eac3", ["-b:a", "192k"]),
-        "flac": ("flac", []),
-        "alac": ("alac", []),
-        "mp2": ("mp2", ["-b:a", "192k"]),
-    }
+    # Dono original video segments ka duration accurately split karo.
+    half = dur / 2.0
+    second = max(0.001, dur - half)
 
-    vcodec = info["vcodec"]
-    if vcodec not in video_encoders:
-        raise RuntimeError(
-            f"FAST insert supported nahi: video codec '{vcodec or 'unknown'}' ke liye "
-            "matching image-clip encoder configured nahi hai. Original video re-encode nahi ki; "
-            "insert image ke bina original upload karo ya video ko H.264 MP4 me convert karo."
-        )
-    if info["audio"] and info["acodec"] not in audio_encoders:
-        raise RuntimeError(
-            f"FAST insert supported nahi: audio codec '{info['acodec'] or 'unknown'}' ke liye "
-            "matching silent-audio encoder configured nahi hai. Original video re-encode nahi ki."
-        )
+    # Keep original aspect ratio; cap output to 1280x720 to avoid Render OOM.
+    w, h = int(info["w"]), int(info["h"])
+    factor = min(1.0, 1280.0 / max(w, 1), 720.0 / max(h, 1))
+    out_w = max(2, int(w * factor) // 2 * 2)
+    out_h = max(2, int(h * factor) // 2 * 2)
+    fps = info["fps"] or "30"
 
-    L, dur, W, H, fps = INSERT_SECONDS, info["dur"], info["w"], info["h"], info["fps"]
-    half = dur / 2
-    root, ext = os.path.splitext(path)
-    ext = ext or ".mp4"
-    clip, lst, out_path = root + "_img" + ext, root + "_list.txt", root + "_ins" + ext
-    venc, vopts = video_encoders[vcodec]
-    prog.text = f"🖼️ Image jod raha hoon (FAST attempt: {vcodec}, original video copy)..."
-
-    try:
-        cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
-               "-filter_threads", "1", "-filter_complex_threads", "1",
-               "-loop", "1", "-framerate", fps, "-t", str(L), "-i", INSERT_IMG]
-        if info["audio"]:
-            layout = "mono" if info["ach"] == 1 else "stereo"
-            cmd += ["-f", "lavfi", "-t", str(L), "-i",
-                    f"anullsrc=r={info['arate']}:cl={layout}"]
-        pix_fmt = "yuv420p"
-        cmd += ["-vf", f"scale={W}:{H}:force_original_aspect_ratio=decrease,"
-                       f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps},format={pix_fmt}",
-                "-c:v", venc, *vopts]
-        if info["audio"]:
-            aenc, aopts = audio_encoders[info["acodec"]]
-            cmd += ["-c:a", aenc, *aopts, "-ar", str(info["arate"]), "-ac", str(info["ach"])]
-        # One encoder thread is important on Render Free (512 MB RAM):
-        # x264/x265 auto-threading can otherwise create a large memory spike.
-        cmd += ["-threads", "1", "-shortest", clip]
-        print(f"INSERT: still clip encoding started codec={vcodec} size={W}x{H} fps={fps}", flush=True)
-        await _run_ff(cmd)
-        print("INSERT: still clip encoded; starting stream-copy concat", flush=True)
-
-        q = lambda value: value.replace("\\", "/").replace("'", "'\\''")
-        with open(lst, "w", encoding="utf-8") as f:
-            f.write(f"file '{q(clip)}'\n")
-            f.write(f"file '{q(path)}'\ninpoint 0\noutpoint {half:.3f}\n")
-            f.write(f"file '{q(clip)}'\n")
-            f.write(f"file '{q(path)}'\ninpoint {half:.3f}\n")
-            f.write(f"file '{q(clip)}'\n")
-
-        # Stream-copy only: no decode/re-encode of the original footage.
-        await _run_ff(["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
-                       "-f", "concat", "-safe", "0", "-i", lst,
-                       "-map", "0", "-c", "copy", "-threads", "1",
-                       "-avoid_negative_ts", "make_zero", out_path])
-        print(f"INSERT: stream-copy concat finished bytes={os.path.getsize(out_path) if os.path.exists(out_path) else 0}", flush=True)
-        if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
-            raise RuntimeError("FAST concat ne output file nahi banayi")
-
-    except asyncio.CancelledError:
-        safe_delete(out_path)
-        raise
-    except Exception as e:
-        safe_delete(out_path)
-        msg = str(e)
-        raise RuntimeError(
-            "FAST insert is video ke codec/container ke saath technically compatible nahi ho paya. "
-            "Poore video ko slow mode me re-encode nahi kiya gaya, isliye original quality/audio safe hai. "
-            "Insert image ke bina original upload kar sakte ho. Technical detail: " + msg[-500:]
-        ) from e
-    finally:
-        safe_delete(clip)
-        safe_delete(lst)
-
-    prog.text = "🖼️ Image jud gayi: 100% (original video stream-copy)"
-    return out_path
-
-
-async def add_insert_clips_slow(path, prog):
-    """SLOW (purana tareeka): poori video re-encode. Sirf tab chalta hai jab fast mode possible na ho.
-    Video ke shuru, bilkul beech aur end me INSERT_SECONDS sec ki image jodta hai.
-    Nayi file ka path return karta hai (original file waisi hi rehti hai)."""
-    info = await _probe_video(path)
-    L = INSERT_SECONDS
-    dur, W, H, fps = info["dur"], info["w"], info["h"], info["fps"]
-    half = dur / 2
+    root = os.path.splitext(path)[0]
+    out_path = root + "_ins.mp4"
     total_out = dur + 3 * L
-    out_path = os.path.splitext(path)[0] + "_ins.mp4"
+    silent_index = 2
 
-    img = ["-loop", "1", "-framerate", fps, "-t", str(L), "-i", INSERT_IMG]
-    cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin", "-progress", "pipe:1", "-nostats"]
-    cmd += img                                                   # 0: image (shuru)
-    cmd += ["-t", f"{half:.3f}", "-i", path]                     # 1: video pehla aadha
-    cmd += img                                                   # 2: image (beech)
-    cmd += ["-ss", f"{half:.3f}", "-i", path]                    # 3: video doosra aadha
-    cmd += img                                                   # 4: image (end)
+    # Input 0 = untouched source video, 1 = still image loop, 2 = silent audio.
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
+        "-filter_threads", "1", "-filter_complex_threads", "1",
+        "-i", path,
+        "-loop", "1", "-framerate", str(fps), "-t", str(L), "-i", INSERT_IMG,
+    ]
     if info["audio"]:
-        for _ in range(3):                                       # 5,6,7: silent audio
-            cmd += ["-f", "lavfi", "-t", str(L), "-i", "anullsrc=r=48000:cl=stereo"]
+        layout = "mono" if int(info.get("ach", 2)) == 1 else "stereo"
+        cmd += ["-f", "lavfi", "-t", str(L), "-i", f"anullsrc=r=48000:cl={layout}"]
 
-    fit = (f"scale={W}:{H}:force_original_aspect_ratio=decrease,"
-           f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,fps={fps},format=yuv420p")
-    fc = [f"[{k}:v]{fit}[v{k}]" for k in range(5)]
+    fit = (
+        f"scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,"
+        f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:color=black,"
+        f"setsar=1,fps={fps},format=yuv420p"
+    )
+    fc = [
+        # Split the single still-image input into three 20-second image segments.
+        "[1:v]split=3[img0][img2][img4]",
+        f"[img0]{fit},trim=duration={L},setpts=PTS-STARTPTS[v0]",
+        f"[img2]{fit},trim=duration={L},setpts=PTS-STARTPTS[v2]",
+        f"[img4]{fit},trim=duration={L},setpts=PTS-STARTPTS[v4]",
+        # Split original video into two continuous halves; do not loop or repeat it.
+        "[0:v]split=2[srcv0][srcv1]",
+        f"[srcv0]trim=start=0:duration={half:.6f},setpts=PTS-STARTPTS,{fit}[v1]",
+        f"[srcv1]trim=start={half:.6f}:duration={second:.6f},setpts=PTS-STARTPTS,{fit}[v3]",
+    ]
+
     if info["audio"]:
-        afmt = "aformat=sample_fmts=fltp:channel_layouts=stereo"
-        fc.append(f"[1:a]aresample=48000,{afmt}[a1]")
-        fc.append(f"[3:a]aresample=48000,{afmt}[a3]")
-        for k in (5, 6, 7):
-            fc.append(f"[{k}:a]{afmt}[a{k}]")
-        order = ["[v0][a5]", "[v1][a1]", "[v2][a6]", "[v3][a3]", "[v4][a7]"]
-        fc.append("".join(order) + "concat=n=5:v=1:a=1[v][a]")
+        # Audio from source is split at the same timestamp as the video.
+        # Image clips receive silence only, so source audio never plays over a still.
+        afmt = "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"
+        fc += [
+            "[0:a:0]asplit=2[srca0][srca1]",
+            f"[srca0]atrim=start=0:duration={half:.6f},asetpts=PTS-STARTPTS,{afmt}[a1]",
+            f"[srca1]atrim=start={half:.6f}:duration={second:.6f},asetpts=PTS-STARTPTS,{afmt}[a3]",
+            "[2:a]asplit=3[sil0][sil2][sil4]",
+            f"[sil0]atrim=duration={L},asetpts=PTS-STARTPTS,{afmt}[a0]",
+            f"[sil2]atrim=duration={L},asetpts=PTS-STARTPTS,{afmt}[a2]",
+            f"[sil4]atrim=duration={L},asetpts=PTS-STARTPTS,{afmt}[a4]",
+            "[v0][a0][v1][a1][v2][a2][v3][a3][v4][a4]concat=n=5:v=1:a=1[v][a]",
+        ]
     else:
         fc.append("[v0][v1][v2][v3][v4]concat=n=5:v=1:a=0[v]")
 
     cmd += ["-filter_complex", ";".join(fc), "-map", "[v]"]
     if info["audio"]:
-        cmd += ["-map", "[a]", "-c:a", "aac", "-b:a", "128k", "-ar", "48000"]
-    cmd += ["-c:v", "libx264", "-preset", INSERT_PRESET, "-crf", str(INSERT_CRF), "-pix_fmt", "yuv420p",
-            "-movflags", "+faststart", "-max_muxing_queue_size", "1024", out_path]
+        cmd += ["-map", "[a]", "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]
+    cmd += [
+        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25",
+        "-pix_fmt", "yuv420p", "-threads", "1", "-max_muxing_queue_size", "256",
+        "-movflags", "+faststart", "-t", f"{total_out:.3f}",
+        "-progress", "pipe:1", "-nostats", out_path,
+    ]
 
-    prog.text = f"🖼️ Image jod raha hoon (slow mode, {L}s har jagah): 0%"
-    t0 = time.time()
+    prog.text = "🖼️ Image insert: 0% | Speed: calculate ho rahi hai | ETA: calculate ho raha hai"
+    t0 = time.monotonic()
     proc = await asyncio.create_subprocess_exec(
         *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
     )
@@ -881,33 +821,53 @@ async def add_insert_clips_slow(path, prog):
             if not line:
                 break
             err_buf.append(line.decode("utf-8", "replace"))
-            del err_buf[:-30]
+            if len(err_buf) > 40:
+                del err_buf[:-30]
 
     err_task = asyncio.create_task(read_err())
+    last_speed = 0.0
     try:
         while True:
             line = await proc.stdout.readline()
             if not line:
                 break
-            s = line.decode("utf-8", "replace").strip()
-            if s.startswith("out_time_us=") or s.startswith("out_time_ms="):
+            item = line.decode("utf-8", "replace").strip()
+            if item.startswith("out_time_us=") or item.startswith("out_time_ms="):
                 try:
-                    cur = int(s.split("=", 1)[1]) / 1_000_000   # dono microsecond me aate hain
-                except ValueError:
+                    current = int(item.split("=", 1)[1]) / 1_000_000.0
+                except (ValueError, TypeError):
                     continue
-                if cur > 0:
-                    pct = min(cur / total_out * 100, 99)
-                    el = time.time() - t0
-                    eta = (el / cur * (total_out - cur)) if cur > 0 else 0
-                    prog.text = (f"🖼️ Image jod raha hoon (slow): {pct:.0f}%  "
-                                 f"({int(cur // 60)}m/{int(total_out // 60)}m)  ETA ~{int(eta // 60)}m")
+                if current > 0:
+                    elapsed = max(0.1, time.monotonic() - t0)
+                    speed = current / elapsed
+                    if speed > 0:
+                        last_speed = speed
+                    pct = min(99, current / total_out * 100)
+                    eta = max(0, (total_out - current) / last_speed) if last_speed > 0 else 0
+                    prog.text = (
+                        f"🖼️ Image insert: {pct:.0f}% "
+                        f"({int(current)}s/{int(total_out)}s) | "
+                        f"Speed: {last_speed:.2f}x | ETA: {int(eta)}s"
+                    )
+            elif item == "progress=end":
+                break
+
         await proc.wait()
         await err_task
         if proc.returncode != 0:
-            raise RuntimeError("ffmpeg fail: " + "".join(err_buf)[-400:])
-        if not os.path.exists(out_path) or os.path.getsize(out_path) == 0:
-            raise RuntimeError("ffmpeg ne file nahi banayi")
-    except BaseException:   # cancel ya error: ffmpeg rokk do, adhoori file hata do
+            raise RuntimeError("ffmpeg fail: " + "".join(err_buf)[-700:])
+        if not os.path.exists(out_path) or os.path.getsize(out_path) <= 0:
+            raise RuntimeError("FFmpeg ne output file nahi banayi")
+
+        # Verify the output is approximately source duration + three image clips.
+        out_info = await _probe_video(out_path)
+        expected = dur + 3 * L
+        actual = float(out_info["dur"])
+        if abs(actual - expected) > max(2.0, expected * 0.03):
+            raise RuntimeError(
+                f"Output duration galat hai: expected ~{expected:.1f}s, mila {actual:.1f}s"
+            )
+    except BaseException:
         if proc.returncode is None:
             try:
                 proc.kill()
@@ -917,11 +877,19 @@ async def add_insert_clips_slow(path, prog):
                 await proc.wait()
             except Exception:
                 pass
-        err_task.cancel()
+        if not err_task.done():
+            err_task.cancel()
         safe_delete(out_path)
         raise
-    prog.text = "🖼️ Image jud gayi: 100%"
+
+    prog.text = f"🖼️ Image insert: 100% | 3 clips × {L}s | Total +{3 * L}s"
+    gc.collect()
     return out_path
+
+
+async def add_insert_clips_slow(path, prog):
+    """Compatibility wrapper: all insert processing uses the corrected timeline."""
+    return await add_insert_clips(path, prog)
 
 
 # ---------- settings: thumbnail + insert image + word replace ----------
@@ -1819,7 +1787,7 @@ async def main():
             lines.append("😴 Abhi koi kaam nahi chal raha (idle)")
         lines.append(f"📋 Queue me: {queue.qsize()} kaam")
         lines.append(f"📡 Upload connections: {len(UPLOAD_CLIENTS)}")
-        lines.append(f"🖼️ Insert image: {'set hai (' + str(INSERT_SECONDS) + 's shuru/beech/end)' if os.path.exists(INSERT_IMG) else 'set nahi hai'}")
+        lines.append(f"🖼️ Insert image: {'set hai (' + str(INSERT_SECONDS) + 's × 3 = ' + str(INSERT_SECONDS * 3) + 's extra)' if os.path.exists(INSERT_IMG) else 'set nahi hai'}")
         await event.reply("\n".join(lines))
 
     # ---------- thumbnail commands ----------

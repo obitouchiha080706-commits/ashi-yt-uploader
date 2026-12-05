@@ -65,9 +65,9 @@ YT_TOKEN_JSON = os.environ.get("YT_TOKEN_JSON") or open(
 
 PORT = int(os.getenv("PORT", "8000"))
 # Speed settings: env variable se badal sakte ho (phone/kam RAM par kam rakho, PC par badha sakte ho)
-WORKERS = int(os.getenv("DL_WORKERS", "4"))             # ek saath kitne download requests
-UP_CONNECTIONS = int(os.getenv("UP_CONNECTIONS", "1"))   # Telegram upload connections
-UP_WORKERS = int(os.getenv("UP_WORKERS", "2"))           # har connection par ek saath kitne parts
+WORKERS = int(os.getenv("DL_WORKERS", "12"))             # ek saath kitne download requests
+UP_CONNECTIONS = int(os.getenv("UP_CONNECTIONS", "4"))   # Telegram upload connections
+UP_WORKERS = int(os.getenv("UP_WORKERS", "8"))           # har connection par ek saath kitne parts
 START_TIME = time.time()
 UPLOAD_CLIENTS = []                      # main() me bharta hai
 CANCEL_EVT = threading.Event()           # cancel dabane par set hota hai
@@ -77,17 +77,13 @@ BG_TASKS = []                            # background tasks ka reference
 CANCEL_BTN = [[Button.inline("❌ Cancel", b"cancel")]]
 PRIVACY = "unlisted"
 CATEGORY_ID = "22"
-UPLOAD_CHUNK = int(os.getenv("YT_CHUNK_MB", "4")) * 1024 * 1024   # YouTube chunk (256KB ka multiple)
+UPLOAD_CHUNK = int(os.getenv("YT_CHUNK_MB", "16")) * 1024 * 1024   # YouTube chunk (256KB ka multiple)
 # Download size limit (GB). PC par disk jitni ho utni; env variable MAX_SIZE_GB se badlo
 MAX_SIZE = int(float(os.getenv("MAX_SIZE_GB", "4")) * 1024 ** 3)
 TG_LIMIT = 2000 * 1024 * 1024            # Telegram bot ek file max ~2GB hi bhej sakta hai
 # Temporary download folder. Doosri drive (jaise D:) par rakhna ho to DOWNLOAD_DIR env variable set karo
 DOWNLOAD_DIR = os.getenv("DOWNLOAD_DIR") or os.path.join(tempfile.gettempdir(), "yt_uploader")
 SCOPES = ["https://www.googleapis.com/auth/youtube.upload"]
-# Insert image (video me shuru / beech / end me lagne wali image) settings
-INSERT_SECONDS = int(os.getenv("INSERT_SECONDS", "20"))      # har jagah kitne second image dikhe
-INSERT_PRESET = os.getenv("INSERT_PRESET", "veryfast")       # ffmpeg speed: ultrafast / veryfast / fast / medium
-INSERT_CRF = os.getenv("INSERT_CRF", "23")                   # quality (kam number = achhi quality, badi file)
 # ----------------------------------------
 
 # t.me/c/ID/9-30   ya   t.me/c/ID/TOPIC/9-30
@@ -98,15 +94,13 @@ VIDEO_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".flv", ".wmv", ".m4v", "
 
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
-# Custom thumbnail, insert image aur word-replace rules (restart ke baad bhi bachne ke liye Saved Messages me save hote hain)
+# Custom thumbnail aur word-replace rules (restart ke baad bhi bachne ke liye Saved Messages me save hote hain)
 THUMB_TG = os.path.join(DOWNLOAD_DIR, "thumb_tg.jpg")   # Telegram ke liye chhota (320px, <200KB)
 THUMB_YT = os.path.join(DOWNLOAD_DIR, "thumb_yt.jpg")   # YouTube ke liye bada (<2MB)
-INSERT_IMG = os.path.join(DOWNLOAD_DIR, "insert_img.jpg")   # video ke andar lagne wali image (thumbnail se alag)
-SETTINGS = {"rules": [], "thumb_msg_id": None, "insert_msg_id": None, "bot_sessions": []}
+SETTINGS = {"rules": [], "thumb_msg_id": None, "bot_sessions": []}
 SETTINGS_MSG = {"id": None}
 SETTINGS_TAG = "#ytbot_settings"
 THUMB_TAG = "#ytbot_thumb"
-INSERT_TAG = "#ytbot_insert"
 
 
 # ---------- /help ka text ----------
@@ -118,9 +112,6 @@ BOT_COMMANDS = [
     ("setthumb", "Thumbnail set karna (photo ke saath)"),
     ("thumb", "Abhi ka thumbnail dekhna"),
     ("delthumb", "Thumbnail hatana"),
-    ("setinsert", "Video ke andar lagne wali image set karna"),
-    ("insert", "Abhi ki insert image dekhna"),
-    ("delinsert", "Insert image hatana"),
     ("replace", "Words badalna ya hatana"),
     ("replacelist", "Saare replace rules dekhna"),
     ("delreplace", "Ek replace rule hatana"),
@@ -193,23 +184,7 @@ Thumbnail set karne ke 2 tareeke:
 Set hone ke baad har upload (Telegram aur YouTube dono) me lagta hai. Hatane par original thumbnail wapas lagta hai.
 Note: YouTube par custom thumbnail ke liye channel verified hona chahiye (youtube.com/verify).
 
-━━ 6. INSERT IMAGE (video ke andar) ━━
-Ye thumbnail se alag hai. Ye image video ke andar jud jati hai:
-• shuru me 20 sec
-• bilkul beech me 20 sec
-• end me 20 sec
-Yani 1 ghante ki video 1h 01m ki ho jayegi. Image ke time par awaaz silent rehti hai.
-
-/setinsert
-  (a) Photo bhejo aur caption me /setthumb ki jagah /setinsert likho
-  (b) Ya pehle se bheji photo par reply karke /setinsert likho
-/insert  → abhi ki insert image dekho
-/delinsert  → image hata do (phir video waisi hi upload hogi)
-
-Ye sirf YouTube par jane wali video me lagti hai. Telegram par original video hi jaati hai.
-Video ko ek controlled FFmpeg pass me process kiya jata hai. Original video ke dono parts ka audio preserve hota hai; image ke teenon 20-second segments silent rehte hain. Render Free ke liye one-thread aur max 720p processing rakhi gayi hai.
-
-━━ 7. WORDS BADALNA / HATANA ━━
+━━ 6. WORDS BADALNA / HATANA ━━
 /replace purana => naya
 Jaise:  /replace Biology => Bio
 
@@ -227,8 +202,8 @@ Class => Lecture
 
 Ye file ke naam, caption aur YouTube title par lagta hai. Capital/small ka farq nahi padta. Link ke saath jo title aap khud dete ho (link | Title) usme replace nahi lagta.
 
-━━ 8. DHYAN RAKHNE WALI BAATEN ━━
-• Thumbnail, insert image aur replace rules aapke Saved Messages me save rehte hain, restart ke baad bhi bache rehte hain. Wo messages delete mat karna.
+━━ 7. DHYAN RAKHNE WALI BAATEN ━━
+• Thumbnail aur replace rules aapke Saved Messages me save rehte hain, restart ke baad bhi bache rehte hain. Wo messages delete mat karna.
 • Bot restart ya redeploy hone par chalte kaam aur queue ruk jate hain. Bot "🟢 Bot online" ka message bhejta hai, tab dobara link bhejna padta hai.
 • Roz YouTube par kuch hi videos ja sakte hain (API limit).
 • Sirf OWNER_ID wale log hi bot use kar sakte hain.
@@ -630,269 +605,7 @@ def safe_delete(path):
             gc.collect()
 
 
-# ---------- video me insert image (shuru / beech / end) ----------
-async def _probe_video(path):
-    """ffprobe se video ki info: duration, width, height, fps, audio, codec."""
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            "ffprobe", "-v", "error", "-print_format", "json", "-show_streams", "-show_format", path,
-            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-        )
-    except FileNotFoundError:
-        raise RuntimeError("ffmpeg/ffprobe install nahi hai (Dockerfile me ffmpeg add karo)")
-    out, err = await proc.communicate()
-    if proc.returncode != 0:
-        raise RuntimeError("ffprobe fail: " + err.decode("utf-8", "replace")[-200:])
-    data = json.loads(out.decode("utf-8", "replace") or "{}")
-    streams = data.get("streams", [])
-    vs = None
-    for s in streams:
-        if s.get("codec_type") == "video" and not s.get("disposition", {}).get("attached_pic"):
-            vs = s
-            break
-    if not vs:
-        raise RuntimeError("Video stream nahi mili")
-    has_audio = any(s.get("codec_type") == "audio" for s in streams)
-    w, h = int(vs.get("width") or 0), int(vs.get("height") or 0)
-    # mobile videos me rotation hoti hai: ffmpeg khud ghumata hai, to width/height badalni padti hai
-    rot = 0
-    try:
-        rot = int(float((vs.get("tags") or {}).get("rotate", 0)))
-    except Exception:
-        pass
-    for sd in vs.get("side_data_list", []) or []:
-        if "rotation" in sd:
-            try:
-                rot = int(float(sd["rotation"]))
-            except Exception:
-                pass
-    if abs(rot) % 180 == 90:
-        w, h = h, w
-    w, h = w - (w % 2), h - (h % 2)   # H.264 ke liye even size
-    if w <= 0 or h <= 0:
-        raise RuntimeError("Video ka size pata nahi chala")
-    fps = 30.0
-    fps_str = "30"
-    for key in ("avg_frame_rate", "r_frame_rate"):
-        try:
-            num, den = str(vs.get(key, "0/0")).split("/")
-            val = float(num) / float(den)
-            if 1 <= val <= 120:
-                fps = val
-                fps_str = f"{int(num)}/{int(den)}"
-                break
-        except Exception:
-            continue
-    if fps > 60:
-        fps_str = "60"
-    dur = 0.0
-    try:
-        dur = float(data.get("format", {}).get("duration") or vs.get("duration") or 0)
-    except Exception:
-        pass
-    if dur <= 0:
-        raise RuntimeError("Video ki duration pata nahi chali")
-    vcodec = vs.get("codec_name", "")
-    acodec, arate, ach = "", 48000, 2
-    for s in streams:
-        if s.get("codec_type") == "audio":
-            acodec = s.get("codec_name", "")
-            arate = int(s.get("sample_rate") or 48000)
-            ach = int(s.get("channels") or 2)
-            break
-    return {"dur": dur, "w": w, "h": h, "fps": fps_str, "audio": has_audio,
-            "vcodec": vcodec, "acodec": acodec, "arate": arate, "ach": ach}
-
-
-async def _run_ff(cmd):
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.PIPE)
-    try:
-        _, err = await proc.communicate()
-    except BaseException:
-        if proc.returncode is None:
-            proc.kill()
-        raise
-    if proc.returncode != 0:
-        raise RuntimeError("ffmpeg fail: " + err.decode("utf-8", "replace")[-300:])
-
-
-async def add_insert_clips(path, prog):
-    """Image ko start, middle aur end me INSERT_SECONDS ke liye lagata hai.
-
-    Original input file ko kabhi overwrite nahi karta. Output timeline:
-      image (20s) + original video ka first half + image (20s)
-      + original video ka second half + image (20s)
-
-    Original video ke dono parts ka audio preserve hota hai. Image segments par
-    silent audio hota hai. Ek hi FFmpeg pass, one thread aur max 720p frame size
-    Render Free (512 MB) par memory pressure kam rakhte hain.
-    """
-    if not os.path.exists(INSERT_IMG):
-        raise RuntimeError("Insert image set nahi hai")
-
-    info = await _probe_video(path)
-    L = max(1, int(INSERT_SECONDS))
-    dur = float(info["dur"])
-    if dur < 2:
-        raise RuntimeError("Video bahut chhoti hai; insert ke liye kam se kam 2 seconds chahiye")
-
-    # Dono original video segments ka duration accurately split karo.
-    half = dur / 2.0
-    second = max(0.001, dur - half)
-
-    # Keep original aspect ratio; cap output to 1280x720 to avoid Render OOM.
-    w, h = int(info["w"]), int(info["h"])
-    factor = min(1.0, 1280.0 / max(w, 1), 720.0 / max(h, 1))
-    out_w = max(2, int(w * factor) // 2 * 2)
-    out_h = max(2, int(h * factor) // 2 * 2)
-    fps = info["fps"] or "30"
-
-    root = os.path.splitext(path)[0]
-    out_path = root + "_ins.mp4"
-    total_out = dur + 3 * L
-    silent_index = 2
-
-    # Input 0 = untouched source video, 1 = still image loop, 2 = silent audio.
-    cmd = [
-        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error", "-nostdin",
-        "-filter_threads", "1", "-filter_complex_threads", "1",
-        "-i", path,
-        "-loop", "1", "-framerate", str(fps), "-t", str(L), "-i", INSERT_IMG,
-    ]
-    if info["audio"]:
-        layout = "mono" if int(info.get("ach", 2)) == 1 else "stereo"
-        cmd += ["-f", "lavfi", "-t", str(L), "-i", f"anullsrc=r=48000:cl={layout}"]
-
-    fit = (
-        f"scale={out_w}:{out_h}:force_original_aspect_ratio=decrease,"
-        f"pad={out_w}:{out_h}:(ow-iw)/2:(oh-ih)/2:color=black,"
-        f"setsar=1,fps={fps},format=yuv420p"
-    )
-    fc = [
-        # Split the single still-image input into three 20-second image segments.
-        "[1:v]split=3[img0][img2][img4]",
-        f"[img0]{fit},trim=duration={L},setpts=PTS-STARTPTS[v0]",
-        f"[img2]{fit},trim=duration={L},setpts=PTS-STARTPTS[v2]",
-        f"[img4]{fit},trim=duration={L},setpts=PTS-STARTPTS[v4]",
-        # Split original video into two continuous halves; do not loop or repeat it.
-        "[0:v]split=2[srcv0][srcv1]",
-        f"[srcv0]trim=start=0:duration={half:.6f},setpts=PTS-STARTPTS,{fit}[v1]",
-        f"[srcv1]trim=start={half:.6f}:duration={second:.6f},setpts=PTS-STARTPTS,{fit}[v3]",
-    ]
-
-    if info["audio"]:
-        # Audio from source is split at the same timestamp as the video.
-        # Image clips receive silence only, so source audio never plays over a still.
-        afmt = "aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo"
-        fc += [
-            "[0:a:0]asplit=2[srca0][srca1]",
-            f"[srca0]atrim=start=0:duration={half:.6f},asetpts=PTS-STARTPTS,{afmt}[a1]",
-            f"[srca1]atrim=start={half:.6f}:duration={second:.6f},asetpts=PTS-STARTPTS,{afmt}[a3]",
-            "[2:a]asplit=3[sil0][sil2][sil4]",
-            f"[sil0]atrim=duration={L},asetpts=PTS-STARTPTS,{afmt}[a0]",
-            f"[sil2]atrim=duration={L},asetpts=PTS-STARTPTS,{afmt}[a2]",
-            f"[sil4]atrim=duration={L},asetpts=PTS-STARTPTS,{afmt}[a4]",
-            "[v0][a0][v1][a1][v2][a2][v3][a3][v4][a4]concat=n=5:v=1:a=1[v][a]",
-        ]
-    else:
-        fc.append("[v0][v1][v2][v3][v4]concat=n=5:v=1:a=0[v]")
-
-    cmd += ["-filter_complex", ";".join(fc), "-map", "[v]"]
-    if info["audio"]:
-        cmd += ["-map", "[a]", "-c:a", "aac", "-b:a", "128k", "-ar", "48000", "-ac", "2"]
-    cmd += [
-        "-c:v", "libx264", "-preset", "ultrafast", "-crf", "25",
-        "-pix_fmt", "yuv420p", "-threads", "1", "-max_muxing_queue_size", "256",
-        "-movflags", "+faststart", "-t", f"{total_out:.3f}",
-        "-progress", "pipe:1", "-nostats", out_path,
-    ]
-
-    prog.text = "🖼️ Image insert: 0% | Speed: calculate ho rahi hai | ETA: calculate ho raha hai"
-    t0 = time.monotonic()
-    proc = await asyncio.create_subprocess_exec(
-        *cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
-    )
-    err_buf = []
-
-    async def read_err():
-        while True:
-            line = await proc.stderr.readline()
-            if not line:
-                break
-            err_buf.append(line.decode("utf-8", "replace"))
-            if len(err_buf) > 40:
-                del err_buf[:-30]
-
-    err_task = asyncio.create_task(read_err())
-    last_speed = 0.0
-    try:
-        while True:
-            line = await proc.stdout.readline()
-            if not line:
-                break
-            item = line.decode("utf-8", "replace").strip()
-            if item.startswith("out_time_us=") or item.startswith("out_time_ms="):
-                try:
-                    current = int(item.split("=", 1)[1]) / 1_000_000.0
-                except (ValueError, TypeError):
-                    continue
-                if current > 0:
-                    elapsed = max(0.1, time.monotonic() - t0)
-                    speed = current / elapsed
-                    if speed > 0:
-                        last_speed = speed
-                    pct = min(99, current / total_out * 100)
-                    eta = max(0, (total_out - current) / last_speed) if last_speed > 0 else 0
-                    prog.text = (
-                        f"🖼️ Image insert: {pct:.0f}% "
-                        f"({int(current)}s/{int(total_out)}s) | "
-                        f"Speed: {last_speed:.2f}x | ETA: {int(eta)}s"
-                    )
-            elif item == "progress=end":
-                break
-
-        await proc.wait()
-        await err_task
-        if proc.returncode != 0:
-            raise RuntimeError("ffmpeg fail: " + "".join(err_buf)[-700:])
-        if not os.path.exists(out_path) or os.path.getsize(out_path) <= 0:
-            raise RuntimeError("FFmpeg ne output file nahi banayi")
-
-        # Verify the output is approximately source duration + three image clips.
-        out_info = await _probe_video(out_path)
-        expected = dur + 3 * L
-        actual = float(out_info["dur"])
-        if abs(actual - expected) > max(2.0, expected * 0.03):
-            raise RuntimeError(
-                f"Output duration galat hai: expected ~{expected:.1f}s, mila {actual:.1f}s"
-            )
-    except BaseException:
-        if proc.returncode is None:
-            try:
-                proc.kill()
-            except Exception:
-                pass
-            try:
-                await proc.wait()
-            except Exception:
-                pass
-        if not err_task.done():
-            err_task.cancel()
-        safe_delete(out_path)
-        raise
-
-    prog.text = f"🖼️ Image insert: 100% | 3 clips × {L}s | Total +{3 * L}s"
-    gc.collect()
-    return out_path
-
-
-async def add_insert_clips_slow(path, prog):
-    """Compatibility wrapper: all insert processing uses the corrected timeline."""
-    return await add_insert_clips(path, prog)
-
-
-# ---------- settings: thumbnail + insert image + word replace ----------
+# ---------- settings: thumbnail + word replace ----------
 def build_thumbs(src):
     """Ek image se YouTube (bada) aur Telegram (chhota) thumbnail banata hai."""
     from PIL import Image
@@ -918,21 +631,11 @@ def build_thumbs(src):
         q -= 10
 
 
-def build_insert_image(src):
-    """Insert image ko achhi quality me save karta hai (video me lagne ke liye)."""
-    from PIL import Image
-
-    im = Image.open(src).convert("RGB")
-    im.thumbnail((1920, 1920))
-    im.save(INSERT_IMG, "JPEG", quality=95)
-
-
 async def save_settings(user):
     text = SETTINGS_TAG + "\n" + json.dumps(
         {
             "rules": SETTINGS["rules"],
             "thumb_msg_id": SETTINGS["thumb_msg_id"],
-            "insert_msg_id": SETTINGS["insert_msg_id"],
             "bot_sessions": SETTINGS["bot_sessions"],
         },
         ensure_ascii=False,
@@ -963,7 +666,6 @@ async def load_settings(user):
                 data = json.loads(m.message[len(SETTINGS_TAG):].strip() or "{}")
                 SETTINGS["rules"] = [list(x) for x in data.get("rules", [])]
                 SETTINGS["thumb_msg_id"] = data.get("thumb_msg_id")
-                SETTINGS["insert_msg_id"] = data.get("insert_msg_id")
                 SETTINGS["bot_sessions"] = [s for s in data.get("bot_sessions", []) if isinstance(s, str) and s]
                 SETTINGS_MSG["id"] = m.id
                 break
@@ -977,19 +679,7 @@ async def load_settings(user):
                     safe_delete(src)
             else:
                 SETTINGS["thumb_msg_id"] = None
-        iid = SETTINGS.get("insert_msg_id")
-        if iid:
-            m = await user.get_messages("me", ids=iid)
-            if m and m.media:
-                src = await user.download_media(m, file=os.path.join(DOWNLOAD_DIR, "insert_src"))
-                if src:
-                    build_insert_image(src)
-                    safe_delete(src)
-            else:
-                SETTINGS["insert_msg_id"] = None
-        print(f"Settings load: {len(SETTINGS['rules'])} replace rules, "
-              f"thumbnail={'haan' if os.path.exists(THUMB_TG) else 'nahi'}, "
-              f"insert image={'haan' if os.path.exists(INSERT_IMG) else 'nahi'}")
+        print(f"Settings load: {len(SETTINGS['rules'])} replace rules, thumbnail={'haan' if os.path.exists(THUMB_TG) else 'nahi'}")
     except Exception as e:
         print("Settings load nahi hui:", e)
 
@@ -1022,37 +712,6 @@ async def del_thumb(user):
     SETTINGS["thumb_msg_id"] = None
     safe_delete(THUMB_TG)
     safe_delete(THUMB_YT)
-    await save_settings(user)
-    return had
-
-
-async def set_insert(user, bot, media_msg):
-    src = await bot.download_media(media_msg, file=os.path.join(DOWNLOAD_DIR, "insert_new"))
-    if not src:
-        raise RuntimeError("Image download nahi hui")
-    build_insert_image(src)
-    safe_delete(src)
-    old = SETTINGS.get("insert_msg_id")
-    m = await user.send_file("me", INSERT_IMG, caption=INSERT_TAG, force_document=True)
-    SETTINGS["insert_msg_id"] = m.id
-    if old:
-        try:
-            await user.delete_messages("me", [old])
-        except Exception:
-            pass
-    return await save_settings(user)
-
-
-async def del_insert(user):
-    iid = SETTINGS.get("insert_msg_id")
-    had = bool(iid) or os.path.exists(INSERT_IMG)
-    if iid:
-        try:
-            await user.delete_messages("me", [iid])
-        except Exception:
-            pass
-    SETTINGS["insert_msg_id"] = None
-    safe_delete(INSERT_IMG)
     await save_settings(user)
     return had
 
@@ -1340,7 +999,6 @@ async def run_job(users, bot, job):
     await edit_ref(bot, sref, compose(), CANCEL_BTN)
 
     path = None
-    ins_path = None      # insert image wali alag video (sirf YouTube ke liye)
     meta = {}
     results = []
     outcome = "fail"
@@ -1438,27 +1096,11 @@ async def run_job(users, bot, job):
                 results.append("📨 Telegram par bhej diya")
 
             if dest in ("yt", "both"):
-                yt_path = path
-                # insert image: shuru / beech / end me (sirf YouTube wali video me, Telegram par original gayi)
-                if mkind == "video" and os.path.exists(INSERT_IMG):
-                    insp = Note("🖼️ Image jod raha hoon...")
-                    info["p"] = insp
-                    try:
-                        ins_path = await add_insert_clips(path, insp)
-                        yt_path = ins_path
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as e:
-                        if CANCEL_EVT.is_set():
-                            raise
-                        results.append(f"⚠️ Insert image nahi judi, original video upload ho rahi hai: {str(e)[:200]}")
                 up = Progress("⬆️ YouTube upload")
                 info["p"] = up
-                print(f"YT: upload starting file={os.path.basename(yt_path)} size={os.path.getsize(yt_path)}", flush=True)
                 url, note = await loop.run_in_executor(
-                    None, yt_upload_sync, yt_path, yt_title, up, THUMB_YT if os.path.exists(THUMB_YT) else None
+                    None, yt_upload_sync, path, yt_title, up, THUMB_YT if os.path.exists(THUMB_YT) else None
                 )
-                print(f"YT: upload completed {url}", flush=True)
                 results.append(f"▶️ YouTube (Unlisted): {url}{note}")
                 if batch:
                     batch["yt_links"].append(f"{yt_title}\n{url}")
@@ -1489,8 +1131,6 @@ async def run_job(users, bot, job):
         updater.cancel()
         if path:
             safe_delete(path)
-        if ins_path:
-            safe_delete(ins_path)
         if meta.get("thumb"):
             safe_delete(meta["thumb"])
         if batch:
@@ -1523,16 +1163,9 @@ async def watchdog(bot, users):
                         pass
             t = CURRENT.get("task")
             busy = bool(t and not t.done())   # upload/download chal raha ho to internet bhara hota hai, ping slow ho sakti hai
-            if fails in (5, 10, 20, 30):
-                print(
-                    f"Watchdog: {fails} consecutive Telegram health-check failures; "
-                    "process ko kill nahi kar raha. Telethon reconnect ko continue karne de raha hoon.",
-                    flush=True,
-                )
-            # Do not os._exit() here. Telegram can temporarily reset connections or
-            # report PersistentTimestampOutdatedError; killing the Render process
-            # turns a recoverable Telegram hiccup into a full service restart.
-            # Telethon has connection_retries=-1 and keeps reconnecting itself.
+            if fails >= (30 if busy else 5):
+                print("Watchdog: bot atak gaya, restart kar raha hoon...", flush=True)
+                os._exit(1)
 
 
 async def login_bot(saved=None):
@@ -1584,7 +1217,7 @@ async def main():
     if len({(await u.get_me()).id for u in users}) < len(users):
         print("WARNING: do session string same account ki hain!", flush=True)
     settings_user = users[0]
-    await load_settings(settings_user)   # thumbnail + insert image + replace rules + bot sessions wapas load
+    await load_settings(settings_user)   # thumbnail + replace rules + bot sessions wapas load
 
     # Bot (aur upload ke extra connections) ki session Saved Messages me save hoti hai, taaki
     # har restart par naya login na ho (naya login baar-baar karne se Telegram FloodWait deta hai).
@@ -1787,7 +1420,6 @@ async def main():
             lines.append("😴 Abhi koi kaam nahi chal raha (idle)")
         lines.append(f"📋 Queue me: {queue.qsize()} kaam")
         lines.append(f"📡 Upload connections: {len(UPLOAD_CLIENTS)}")
-        lines.append(f"🖼️ Insert image: {'set hai (' + str(INSERT_SECONDS) + 's × 3 = ' + str(INSERT_SECONDS * 3) + 's extra)' if os.path.exists(INSERT_IMG) else 'set nahi hai'}")
         await event.reply("\n".join(lines))
 
     # ---------- thumbnail commands ----------
@@ -1838,57 +1470,6 @@ async def main():
             return
         had = await del_thumb(settings_user)
         await event.reply("🗑️ Thumbnail hata diya." if had else "Koi thumbnail set nahi tha.")
-
-    # ---------- insert image commands (video ke andar shuru/beech/end) ----------
-    @bot.on(events.NewMessage(pattern=r"^/setinsert(?:\s|$)", incoming=True))
-    async def setinsert_cmd(event):
-        if event.sender_id not in OWNER_IDS:
-            return
-        target = event.message if event.message.media else None
-        if not target and event.message.is_reply:
-            target = await event.message.get_reply_message()
-        ok = bool(
-            target and (
-                target.photo
-                or (target.document and (target.document.mime_type or "").startswith("image/"))
-            )
-        )
-        if not ok:
-            await event.reply(
-                "Insert image set karne ke liye ek photo bhejo jiske caption me /setinsert likha ho, "
-                "ya kisi photo par reply karke /setinsert likho."
-            )
-            return
-        wait = await event.reply("⏳ Insert image ban rahi hai...")
-        try:
-            saved = await set_insert(settings_user, bot, target)
-            await wait.delete()
-            extra = "" if saved else "\n⚠️ Ye Saved Messages me save nahi ho paya, restart ke baad hat jayega."
-            await event.reply(
-                f"✅ Insert image set ho gayi. Ab YouTube par jane wali har video me ye image "
-                f"shuru me {INSERT_SECONDS}s, beech me {INSERT_SECONDS}s aur end me {INSERT_SECONDS}s dikhegi "
-                f"(video {INSERT_SECONDS * 3}s lambi ho jayegi).\n"
-                "Telegram par original video hi jayegi.\nHatane ke liye: /delinsert" + extra,
-                file=INSERT_IMG,
-            )
-        except Exception as e:
-            await wait.edit(f"❌ Insert image set nahi hui: {str(e)[:300]}")
-
-    @bot.on(events.NewMessage(pattern=r"^/insert(?:\s|$)", incoming=True))
-    async def insert_cmd(event):
-        if event.sender_id not in OWNER_IDS:
-            return
-        if os.path.exists(INSERT_IMG):
-            await event.reply("🖼️ Abhi ki insert image (hatane ke liye /delinsert):", file=INSERT_IMG)
-        else:
-            await event.reply("Koi insert image set nahi hai. Photo bhejo aur caption me /setinsert likho.")
-
-    @bot.on(events.NewMessage(pattern=r"^/delinsert(?:\s|$)", incoming=True))
-    async def delinsert_cmd(event):
-        if event.sender_id not in OWNER_IDS:
-            return
-        had = await del_insert(settings_user)
-        await event.reply("🗑️ Insert image hata di." if had else "Koi insert image set nahi thi.")
 
     # ---------- word replace commands ----------
     def format_rules():

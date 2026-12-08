@@ -20,6 +20,7 @@ import os
 import random
 import re
 import signal
+import subprocess
 import unicodedata
 import sys
 import tempfile
@@ -519,15 +520,65 @@ def drive_id(link):
 
 
 def drive_download_sync(link):
+    """Google Drive se file download karo; ID /d/ID aur open?id=ID dono supported."""
     import gdown
 
-    out = gdown.download(id=drive_id(link), output=DOWNLOAD_DIR + os.sep, quiet=True)
-    if not out:
-        raise RuntimeError("Drive download fail. File 'Anyone with the link' share honi chahiye.")
+    file_id = drive_id(link)
+    out = gdown.download(id=file_id, output=DOWNLOAD_DIR + os.sep, quiet=True)
+    if not out or not os.path.isfile(out):
+        raise RuntimeError(
+            "Google Drive download fail hua. Drive sharing me 'Anyone with the link' "
+            "ko Viewer access do, aur confirm karo ki link ek direct file ka hai."
+        )
+    if os.path.getsize(out) == 0:
+        safe_delete(out)
+        raise RuntimeError("Google Drive ne empty file di. Link/permission check karo.")
     if os.path.getsize(out) > MAX_SIZE:
-        os.remove(out)
-        raise RuntimeError(f"File bot ki size limit ({human(MAX_SIZE)}) se badi hai.")
+        size = os.path.getsize(out)
+        safe_delete(out)
+        raise RuntimeError(f"File {human(size)} hai; bot ki configured limit {human(MAX_SIZE)} hai.")
     return out, os.path.splitext(os.path.basename(out))[0]
+
+
+def is_video_file(path):
+    """Filename/MIME ke bajaye actual media streams se video detect karo.
+
+    Google Drive kabhi playable video ko extension ke bina ya generic filename se
+    download karta hai. FFprobe content inspect karta hai; hachoir fallback hai.
+    """
+    # Best method: inspect actual container/streams (ffmpeg package includes ffprobe).
+    try:
+        result = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0",
+             "-show_entries", "stream=codec_type", "-of", "default=noprint_wrappers=1:nokey=1", path],
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            timeout=30, check=False,
+        )
+        if result.returncode == 0 and "video" in (result.stdout or "").lower():
+            return True
+        # A successful probe with no video stream means this is not a video.
+        if result.returncode == 0:
+            return False
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        pass
+
+    # Fallback for Windows/local runs where ffprobe is not installed.
+    try:
+        from hachoir.metadata import extractMetadata
+        from hachoir.parser import createParser
+        parser = createParser(path)
+        if parser:
+            with parser:
+                metadata = extractMetadata(parser)
+            if metadata and metadata.has("width") and metadata.has("height"):
+                return True
+    except Exception:
+        pass
+
+    # Last-resort filename/MIME check for common video formats.
+    ext = os.path.splitext(path)[1].lower()
+    mime = mimetypes.guess_type(path)[0] or ""
+    return ext in VIDEO_EXTS or mime.startswith("video/")
 
 
 # ---------- YouTube ----------
@@ -1052,8 +1103,9 @@ async def run_job(users, bot, job):
             # photo/voice/sticker/gif par file ka naam caption nahi banta
             tg_caption = title or caption or (default_title if mkind in ("video", "file", "audio") else "")
 
-            ext = os.path.splitext(path)[1].lower()
-            if mkind == "file" and (ext in VIDEO_EXTS or (mimetypes.guess_type(path)[0] or "").startswith("video/")):
+            # Drive files ko content se inspect karo: playable video ka filename
+            # extensionless / generic ho sakta hai, isliye extension-only check kaafi nahi.
+            if mkind == "file" and is_video_file(path):
                 mkind = "video"
             is_video = mkind in ("video", "videonote")
             if not is_video and dest in ("yt", "both"):

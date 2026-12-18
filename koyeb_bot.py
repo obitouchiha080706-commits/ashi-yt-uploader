@@ -238,20 +238,9 @@ def start_health():
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()
 
-    # Render apna URL RENDER_EXTERNAL_URL me deta hai: khud ko ping karte rehna (sleep se bachne ke liye)
-    ext = os.getenv("RENDER_EXTERNAL_URL")
-    if ext:
-        def self_ping():
-            import urllib.request
-
-            while True:
-                time.sleep(600)
-                try:
-                    urllib.request.urlopen(ext, timeout=20).read()
-                except Exception:
-                    pass
-
-        threading.Thread(target=self_ping, daemon=True).start()
+    # No self-ping: periodic requests to the service's own URL create
+    # unnecessary outbound traffic. The health endpoint remains available
+    # for external health checks.
 
 
 # ---------- helpers ----------
@@ -1463,7 +1452,8 @@ async def main():
         t = CURRENT.get("task")
         running = bool(t and not t.done())
         lines = [f"🟢 Bot LIVE hai (chal raha: {fmt_uptime(time.time() - START_TIME)})"]
-        lines.append(f"🩺 Telegram connection OK ({int(time.time() - STATE['last_ok'])}s pehle check hua)")
+        connected = bot.is_connected() and all(u.is_connected() for u in users)
+        lines.append("🩺 Telegram connection: " + ("connected" if connected else "disconnected"))
         if running:
             comp = CURRENT.get("compose")
             now = comp() if comp else "shuru ho raha hai..."
@@ -1635,7 +1625,9 @@ async def main():
                 queue.task_done()
 
     BG_TASKS.append(asyncio.create_task(worker()))
-    BG_TASKS.append(asyncio.create_task(watchdog(bot, users)))
+    # No minute-by-minute get_me() watchdog: it creates continuous outbound
+    # Telegram API traffic while idle. Telethon handles connection keepalive
+    # and automatic reconnection on its own.
     STATE["ready"] = True
     STATE["last_ok"] = time.time()
     print("Bot chal raha hai...")
